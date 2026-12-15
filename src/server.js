@@ -2,6 +2,7 @@ const express = require('express')
 const { Pool } = require('pg')
 const { hasPermission, hashPassword, verifyPassword, createToken, verifyToken } = require('./auth')
 const { parseSearchNote, matchProperty } = require('./search')
+const { computeInsights } = require('./insights')
 const { LeadRouter } = require('./routing')
 const { TimelineAggregator } = require('./timeline')
 const { buildFacts, generateCaption, validateCaption, renderLanding } = require('./creative')
@@ -67,6 +68,24 @@ async function initDB() {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `)
+    // Campos imobiliários adicionais: ALTER idempotente para bases já existentes.
+    await client.query(`ALTER TABLE properties
+      ADD COLUMN IF NOT EXISTS area_m2 INTEGER,
+      ADD COLUMN IF NOT EXISTS beds INTEGER NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS suites INTEGER NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS bathrooms INTEGER NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS parking_spaces INTEGER NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS condo INTEGER,
+      ADD COLUMN IF NOT EXISTS iptu INTEGER,
+      ADD COLUMN IF NOT EXISTS rent INTEGER,
+      ADD COLUMN IF NOT EXISTS purpose VARCHAR(20) NOT NULL DEFAULT 'venda',
+      ADD COLUMN IF NOT EXISTS furnished BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS pet_friendly BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS balcony BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS condition VARCHAR(30) NOT NULL DEFAULT 'usado',
+      ADD COLUMN IF NOT EXISTS available_from DATE,
+      ADD COLUMN IF NOT EXISTS latitude NUMERIC(9,6),
+      ADD COLUMN IF NOT EXISTS longitude NUMERIC(9,6)`)
 
     // leads por tenant
     await client.query(`
@@ -382,11 +401,46 @@ app.post('/auth/login', async (req, res) => {
 })
 
 /* ── Rotas CRUD — somente exemplos protegidos por permission ── */
+const PROP_FIELDS = `id, ref, area, price, type, status, city, uf, area_m2, beds, suites, bathrooms,
+  parking_spaces, condo, iptu, rent, purpose, furnished, pet_friendly, balcony, condition,
+  available_from, latitude, longitude, created_at`
+
+// Filtros estruturados opcionais via querystring em GET /properties e GET /search.
+// Retorna { where, orderBy }; `params` já contém [tenant_id].
+function buildPropFilters(q, params) {
+  const where = []
+  const add = (column, value, op = '=') => { params.push(value); where.push(`${column} ${op} $${params.length}`) }
+  if (q.area) { params.push(String(q.area)); where.push(`LOWER(area) = LOWER($${params.length})`) }
+  if (q.type) add('type', String(q.type))
+  if (q.status) add('status', String(q.status))
+  if (q.min_price) add('price', Number(q.min_price), '>=')
+  if (q.max_price) add('price', Number(q.max_price), '<=')
+  if (q.min_beds) add('beds', Number(q.min_beds), '>=')
+  if (q.min_suites) add('suites', Number(q.min_suites), '>=')
+  if (q.min_bathrooms) add('bathrooms', Number(q.min_bathrooms), '>=')
+  if (q.min_parking) add('parking_spaces', Number(q.min_parking), '>=')
+  if (q.min_area_m2) add('area_m2', Number(q.min_area_m2), '>=')
+  if (q.max_condo) add('condo', Number(q.max_condo), '<=')
+  if (q.max_rent) add('rent', Number(q.max_rent), '<=')
+  if (q.purpose) { params.push(String(q.purpose)); where.push(`(purpose = $${params.length} OR purpose IS NULL)`) }
+  if (q.furnished === 'true') where.push('furnished = TRUE')
+  if (q.pet_friendly === 'true') where.push('pet_friendly = TRUE')
+  if (q.balcony === 'true') where.push('balcony = TRUE')
+  if (q.condition) add('condition', String(q.condition))
+  const orderBy = q.sort === 'price_asc' ? 'price ASC'
+    : q.sort === 'price_desc' ? 'price DESC'
+    : q.sort === 'area_desc' ? 'area_m2 DESC NULLS LAST'
+    : 'created_at DESC'
+  return { where: where.length ? ' AND ' + where.join(' AND ') : '', orderBy }
+}
+
 app.get('/properties', authenticateToken, authorize('property:read'), async (req, res) => {
   try {
+    const params = [req.user.tenant_id]
+    const f = buildPropFilters(req.query, params)
     const { rows } = await pool.query(
-      `SELECT id, ref, area, price, type, status, city, uf FROM properties WHERE tenant_id = $1 ORDER BY created_at DESC`,
-      [req.user.tenant_id]
+      `SELECT ${PROP_FIELDS} FROM properties WHERE tenant_id = $1${f.where} ORDER BY ${f.orderBy}`,
+      params
     )
     res.json(rows)
   } catch (e) {
@@ -395,16 +449,26 @@ app.get('/properties', authenticateToken, authorize('property:read'), async (req
 })
 
 app.post('/properties', authenticateToken, authorize('property:write'), async (req, res) => {
-  const { ref, area, price, type = 'Apartamento', status = 'disponivel', city, uf = 'SP' } = req.body
+  const b = req.body || {}
+  const { ref, area, price } = b
   if (!ref || !area || price == null) {
     return res.status(400).json({ error: 'Campos obrigatórios: ref, area, price' })
   }
+  const intOrNull = v => (v === undefined || v === null || v === '' ? null : Number(v))
   try {
     const { rows } = await pool.query(
-      `INSERT INTO properties (tenant_id, ref, area, price, type, status, city, uf) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, ref, area, price, type, status, city, uf`,
-      [req.user.tenant_id, ref, area, price, type, status, city, uf]
+      `INSERT INTO properties (tenant_id, ref, area, price, type, status, city, uf,
+        area_m2, beds, suites, bathrooms, parking_spaces, condo, iptu, rent, purpose,
+        furnished, pet_friendly, balcony, condition, available_from, latitude, longitude)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
+       RETURNING ${PROP_FIELDS}`,
+      [req.user.tenant_id, ref, area, Number(price), b.type || 'Apartamento', b.status || 'disponivel',
+       b.city, b.uf || 'SP',
+       intOrNull(b.area_m2), intOrNull(b.beds) || 0, intOrNull(b.suites) || 0, intOrNull(b.bathrooms) || 0,
+       intOrNull(b.parking_spaces) || 0, intOrNull(b.condo), intOrNull(b.iptu), intOrNull(b.rent),
+       b.purpose || 'venda', b.furnished === true, b.pet_friendly === true, b.balcony === true,
+       b.condition || 'usado', b.available_from || null, b.latitude || null, b.longitude || null]
     )
-    // audit
     await pool.query(
       `INSERT INTO audit_events (tenant_id, user_id, action, target_type, target_id, details) VALUES ($1, $2, $3, $4, $5, $6)`,
       [req.user.tenant_id, req.user.id, 'property:create', 'property', rows[0].id, JSON.stringify(req.body)]
@@ -413,6 +477,14 @@ app.post('/properties', authenticateToken, authorize('property:write'), async (r
   } catch (e) {
     res.status(500).json({ error: e.message })
   }
+})
+
+/* ── Insights do catálogo ── */
+app.get('/insights', authenticateToken, authorize('property:read'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(`SELECT ${PROP_FIELDS} FROM properties WHERE tenant_id = $1`, [req.user.tenant_id])
+    res.json(computeInsights(rows))
+  } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
 app.get('/leads', authenticateToken, authorize('lead:read'), async (req, res) => {
@@ -443,23 +515,45 @@ app.post('/leads', authenticateToken, authorize('lead:write'), async (req, res) 
   }
 })
 
-/* ── Sprint 2: busca textual com matching explicável ── */
+/* ── Busca textual + filtros estruturados + insights ── */
 app.get('/search', authenticateToken, authorize('property:read'), async (req, res) => {
   const note = String(req.query.note || req.query.q || '')
-  if (!note.trim()) return res.status(400).json({ error: 'Informe o texto da busca: ?note=apartamento no Centro até R$ 500.000' })
+  const hasStructured = ['area', 'type', 'status', 'min_price', 'max_price', 'min_beds', 'min_suites',
+    'min_bathrooms', 'min_parking', 'min_area_m2', 'max_condo', 'max_rent', 'purpose',
+    'furnished', 'pet_friendly', 'balcony', 'condition', 'sort'].some(k => req.query[k])
+  if (!note.trim() && !hasStructured) {
+    return res.status(400).json({ error: 'Informe o texto da busca (?note=...) ou ao menos um filtro (?max_price=...).' })
+  }
   try {
     const criteria = parseSearchNote(note)
+    // Filtros estruturados da querystring sobrescrevem/estendem o parser
+    for (const k of ['area', 'type', 'min_price', 'max_price', 'min_beds', 'min_suites', 'min_bathrooms',
+      'min_parking', 'min_area_m2', 'max_condo', 'max_rent', 'purpose', 'condition']) {
+      if (req.query[k] !== undefined) {
+        if (k === 'area') criteria.areas = [String(req.query.area)]
+        else criteria[k] = Number(req.query[k]) || String(req.query[k])
+      }
+    }
+    if (req.query.furnished === 'true') criteria.furnished = true
+    if (req.query.pet_friendly === 'true') criteria.pets = true
+    if (req.query.balcony === 'true') criteria.balcony = true
+
+    const params = [req.user.tenant_id]
+    const f = buildPropFilters({ ...req.query, status: req.query.status || 'disponivel' }, params)
     const { rows } = await pool.query(
-      `SELECT id, ref, area, price, type, status, city, uf, created_at FROM properties WHERE tenant_id = $1 AND status = 'disponivel'`,
-      [req.user.tenant_id]
+      `SELECT ${PROP_FIELDS} FROM properties WHERE tenant_id = $1${f.where} ORDER BY ${f.orderBy}`,
+      params
     )
-    const results = rows
+    let results = rows
       .map(p => {
         const m = matchProperty(p, criteria)
-        return { ...p, score: m.score, matched: m.matched, whyNot: m.whyNot }
+        const ppm = (p.area_m2 != null && p.area_m2 > 0 && p.price != null) ? Math.round(p.price / p.area_m2) : null
+        return { ...m, ...p, price_per_m2: ppm }
       })
-      .sort((a, b) => b.score - a.score)
-    res.json({ criteria, results })
+      .sort((a, b) => b.score - a.score || (a.price_per_m2 ?? Infinity) - (b.price_per_m2 ?? Infinity))
+    if (req.query.max_results) results = results.slice(0, Math.max(1, Number(req.query.max_results) || 20))
+    const insights = computeInsights(rows)
+    res.json({ criteria, results, insights: { summary: insights.summary, pricePerM2: insights.pricePerM2, suggestions: insights.suggestions } })
   } catch (e) {
     res.status(500).json({ error: e.message })
   }
@@ -913,13 +1007,27 @@ th{background:var(--accs)}tr:last-child td{border-bottom:none}
   <div class="grid" id="kpis"></div>
   <h2>Imóveis</h2>
   <div class="card"><div class="row">
-    <input id="pRef" placeholder="ref (A12)" style="max-width:90px">
-    <input id="pArea" placeholder="bairro" style="max-width:130px">
-    <input id="pPrice" placeholder="preço (inteiros)" type="number" min="0" style="max-width:140px">
-    <input id="pCity" placeholder="cidade" style="max-width:130px">
-    <button id="btnProp">Cadastrar</button>
-    <span class="mut">· busca:</span><input id="qNote" placeholder="apartamento no Centro até 500 mil" style="flex:1;min-width:200px">
-    <button id="btnSearch" class="sec">Buscar</button></div>
+    <input id="pRef" placeholder="ref (A12)" style="max-width:80px">
+    <input id="pArea" placeholder="bairro" style="max-width:110px">
+    <input id="pPrice" placeholder="preço R$" type="number" min="0" style="max-width:110px">
+    <input id="pCity" placeholder="cidade" style="max-width:110px">
+    <input id="pM2" placeholder="m²" type="number" min="0" style="max-width:70px">
+    <input id="pBeds" placeholder="quartos" type="number" min="0" style="max-width:80px">
+    <input id="pBath" placeholder="banh." type="number" min="0" style="max-width:70px">
+    <input id="pPark" placeholder="vagas" type="number" min="0" style="max-width:70px">
+    <input id="pCondo" placeholder="cond. R$" type="number" min="0" style="max-width:95px">
+    <select id="pPurpose" style="max-width:100px"><option value="venda">venda</option><option value="locacao">locação</option></select>
+    <label class="mut"><input type="checkbox" id="pFurnished"> mobiliado</label>
+    <label class="mut"><input type="checkbox" id="pPets"> pets</label>
+    <label class="mut"><input type="checkbox" id="pBalcony"> varanda</label>
+    <button id="btnProp">Cadastrar</button></div>
+    <div class="row" style="margin-top:.6rem">
+      <span class="mut">· busca:</span><input id="qNote" placeholder="apartamento 3 quartos no Centro até 500 mil, 2 vagas, mobiliado" style="flex:1;min-width:220px">
+      <select id="qSort" style="max-width:150px"><option value="">ordem: score</option><option value="price_asc">menor preço</option><option value="price_desc">maior preço</option><option value="area_desc">maior m²</option></select>
+      <button id="btnSearch" class="sec">Buscar</button>
+      <button id="btnInsights" class="sec">Insights</button></div>
+    <div id="searchMeta" class="mut" style="margin-top:.4rem"></div>
+    <div id="insightBox"></div>
     <div id="propList"></div>
   </div>
   <h2>Leads</h2>
@@ -957,7 +1065,7 @@ async function loadAll(){ try{
   $('usageBox').textContent='Uso do mês ('+usage.month+'): zona '+usage.zone+' · manuais '+usage.manualSends+' · automáticas '+usage.autoPosts+' · '+(usage.detail||'');
  }catch(e){msg(e.message,'err')}}
 function renderKpis(p,l,ls,u){$('kpis').innerHTML=[['Imóveis',p.length],['Leads',l.length],['Contratos',ls.length],['Zona de custo',u.zone]].map(([k,v])=>'<div class="card"><div class="kpi">'+v+' <small>'+k+'</small></div></div>').join('')}
-function renderProps(rows){$('propList').innerHTML=rows.length?'<table><tr><th>Ref</th><th>Bairro</th><th>Tipo</th><th>Preço</th><th>Status</th></tr>'+rows.map(p=>'<tr><td>'+(p.ref||'')+'</td><td>'+(p.area||'')+'</td><td>'+(p.type||'')+'</td><td>'+brl(p.price)+'</td><td>'+(p.status||'')+'</td></tr>').join('')+'</table>':'<p class="mut">Nenhum imóvel ainda.</p>'}
+function renderProps(rows){$('propList').innerHTML=rows.length?'<table><tr><th>Ref</th><th>Bairro</th><th>Tipo</th><th>Preço</th><th>R$/m²</th><th>Score</th><th>Status</th></tr>'+rows.map(p=>'<tr><td>'+(p.ref||'')+'</td><td>'+(p.area||'')+'</td><td>'+(p.type||'')+'</td><td>'+brl(p.price)+'</td><td>'+(p.price_per_m2?brl(p.price_per_m2):'—')+'</td><td>'+(p.score!=null?p.score+' pts':'—')+'</td><td>'+(p.status||'')+'</td></tr>').join('')+'</table>':'<p class="mut">Nenhum imóvel ainda.</p>'}
 function renderLeads(rows){$('leadList').innerHTML=rows.length?'<table><tr><th>Nome</th><th>Telefone</th><th>Origem</th><th>Consent.</th><th>Status</th><th></th></tr>'+rows.map(l=>'<tr><td>'+(l.name||'')+'</td><td>'+(l.phone||'')+'</td><td>'+(l.source||'')+'</td><td>'+(l.consent?'sim':'não')+'</td><td>'+(l.status||'')+'</td><td>'+(l.consent?'<button class="sec" onclick="waLink(\\\''+l.id+'\\\')">Link WhatsApp</button>':'')+'</td></tr>').join('')+'</table>':'<p class="mut">Nenhum lead ainda.</p>'}
 window.waLink=async id=>{try{const r=await api('/leads/'+id+'/manual-contact-link',{method:'POST',body:JSON.stringify({})});await api('/manual-actions/'+r.actionId+'/clicked',{method:'POST',body:'{}'});window.open(r.link,'_blank');msg('Link aberto — revise e envie no WhatsApp. Registre a resposta no painel.','info')}catch(e){msg(e.message,'err')}}
 function renderLeases(rows){$('leaseList').innerHTML=rows.length?'<table><tr><th>Locatário</th><th>Imóvel</th><th>Valor</th><th>Início</th><th>Status</th><th>Parcelas</th><th></th></tr>'+rows.map(l=>'<tr><td>'+(l.applicant_name||'')+'</td><td>'+(l.property_ref||'')+'</td><td>'+brl(l.value)+'</td><td>'+(l.start_date||'')+'</td><td>'+(l.status||'')+'</td><td>'+(l.pending_charges!=null?l.pending_charges+' em aberto · '+brl(l.paid_total)+' pago':'—')+'</td><td>'+rentalActions(l)+'</td></tr>').join('')+'</table>':'<p class="mut">Nenhum contrato ainda.</p>'}
@@ -967,8 +1075,12 @@ window.payFirst=async id=>{try{const ls=await api('/leases');const l=ls.find(x=>
 $('btnLogin').onclick=async()=>{try{const r=await api('/auth/login',{method:'POST',body:JSON.stringify({email:$('email').value,password:$('pass').value})});saveTok(r.token);showApp();msg('Bem-vinda(o)!','info')}catch(e){msg(e.message,'err')}};
 $('btnSignup').onclick=async()=>{try{const r=await api('/auth/signup',{method:'POST',body:JSON.stringify({email:$('email').value,password:$('pass').value,role:'owner'})});saveTok(r.token);showApp();msg('Conta criada.','info')}catch(e){msg(e.message,'err')}};
 $('btnLogout').onclick=()=>{saveTok('');showApp()};
-$('btnProp').onclick=async()=>{try{await api('/properties',{method:'POST',body:JSON.stringify({ref:$('pRef').value,area:$('pArea').value,price:Number($('pPrice').value),city:$('pCity').value||'Itapetininga'})});msg('Imóvel cadastrado.','info');loadAll()}catch(e){msg(e.message,'err')}};
-$('btnSearch').onclick=async()=>{try{const r=await api('/search?note='+encodeURIComponent($('qNote').value));renderProps(r.results.map(x=>({...x,score:x.score+' pts'})));msg(r.results.length+' resultado(s). Top: '+brl(r.results[0]?.price)+' — '+((r.results[0]?.matched||[]).slice(0,2).join('; ')||'sem aderência'),'info')}catch(e){msg(e.message,'err')}};
+$('btnProp').onclick=async()=>{try{await api('/properties',{method:'POST',body:JSON.stringify({ref:$('pRef').value,area:$('pArea').value,price:Number($('pPrice').value),city:$('pCity').value||'Itapetininga',area_m2:Number($('pM2').value)||null,beds:Number($('pBeds').value)||0,bathrooms:Number($('pBath').value)||0,parking_spaces:Number($('pPark').value)||0,condo:Number($('pCondo').value)||null,purpose:$('pPurpose').value,furnished:$('pFurnished').checked,pet_friendly:$('pPets').checked,balcony:$('pBalcony').checked})});msg('Imóvel cadastrado.','info');loadAll()}catch(e){msg(e.message,'err')}};
+function renderInsights(ins){if(!ins)return;$('insightBox').innerHTML='<details><summary>Insights do catálogo ('+ins.summary.available+' disponíveis)</summary><div style="padding:.5rem 0">'+(ins.suggestions||[]).map(s=>'• '+s).join('<br>')+(ins.pricePerM2.median?'<br>• Mediana preço/m²: '+brl(ins.pricePerM2.median):'')+'</div></details>'}
+$('btnInsights').onclick=async()=>{try{renderInsights(await api('/insights'))}catch(e){msg(e.message,'err')}};
+$('btnSearch').onclick=async()=>{try{const q=new URLSearchParams({note:$('qNote').value});if($('qSort').value)q.set('sort',$('qSort').value);const r=await api('/search?'+q);renderProps(r.results);renderInsights(r.insights);
+const c=r.criteria||{};const crit=[c.areas?.length?'bairro: '+c.areas.join(', '):'',c.types?.length?'tipo: '+c.types.join('/'):'',c.min_price?'mín '+brl(c.min_price):'',c.max_price?'máx '+brl(c.max_price):'',c.max_rent?'aluguel ≤ '+brl(c.max_rent):'',c.max_condo?'cond ≤ '+brl(c.max_condo):'',c.min_beds?c.min_beds+'+ quartos':'',c.min_suites?c.min_suites+'+ suítes':'',c.min_parking?c.min_parking+'+ vagas':'',c.min_area_m2?c.min_area_m2+'+ m²':'',c.furnished===true?'mobiliado':c.furnished===false?'sem mobília':'',c.pets===true?'pets ok':'',c.balcony===true?'varanda':'',c.purpose?'finalidade: '+c.purpose:''].filter(Boolean).join(' · ');
+$('searchMeta').textContent='Critérios interpretados: '+(crit||'nenhum — use o texto livre');}catch(e){msg(e.message,'err')}};
 $('btnLead').onclick=async()=>{try{await api('/leads',{method:'POST',body:JSON.stringify({name:$('lName').value,phone:$('lPhone').value.replace(/\\D/g,''),consent:$('lConsent').checked,source:'painel'})});msg('Lead registrado.','info');loadAll()}catch(e){msg(e.message,'err')}};
 $('btnLease').onclick=async()=>{try{await api('/leases',{method:'POST',body:JSON.stringify({property_id:$('leProp').value,applicant_name:$('leApp').value,value:Number($('leVal').value),start_date:$('leStart').value,months:12})});msg('Contrato criado em rascunho com 12 cobranças.','info');loadAll()}catch(e){msg(e.message,'err')}};
 $('pass').addEventListener('keydown',e=>{if(e.key==='Enter')$('btnLogin').click()});
