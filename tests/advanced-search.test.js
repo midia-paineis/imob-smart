@@ -21,9 +21,9 @@ describe('coordenadas e mapa', () => {
   test('gera link OpenStreetMap com zoom limitado', () => {
     const link = buildMapLink(-23.55, -46.63, 30)
     assert.ok(link.startsWith('https://www.openstreetmap.org/?mlat=-23.55&mlon=-46.63#map='))
-    assert.ok(link.includes('/19/'), 'zoom 30 deve clampear em 19: ' + link)
+    assert.ok(/#map=19\//.test(link), 'zoom 30 deve clampear em 19: ' + link)
     const def = buildMapLink(-23.55, -46.63)
-    assert.ok(def.includes('/15/'), 'sem zoom usa 15: ' + def)
+    assert.ok(/#map=15\//.test(def), 'sem zoom usa 15: ' + def)
     assert.throws(() => buildMapLink(999, 0), /latitude/)
   })
 })
