@@ -11,6 +11,7 @@ const {
   buildWaMeLink, defaultChannelSettings, validateChannelSettings, costZone,
 } = require('./social')
 const { registerRentalsRoutes } = require('./rentals')
+const { validateCoordinates, buildMapLink, normalizeAlertSettings, renderInsightsReport } = require('./advanced-search')
 
 // Configuração segura — ler de env; nunca commitar .env
 const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/imob_smart'
@@ -486,6 +487,78 @@ app.get('/insights', authenticateToken, authorize('property:read'), async (req, 
     res.json(computeInsights(rows))
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
+
+/* ── Mapa por coordenadas (link OpenStreetMap; nunca embute o mapa na página) ── */
+app.post('/properties/:id/map-link', authenticateToken, authorize('property:read'), async (req, res) => {
+  const { latitude, longitude, zoom } = req.body || {}
+  if (latitude !== undefined || longitude !== undefined) {
+    const checked = validateCoordinates(latitude, longitude)
+    if (!checked.ok) return res.status(400).json({ error: checked.error })
+    try {
+      await pool.query(`UPDATE properties SET latitude = $1, longitude = $2, updated_at = NOW() WHERE id = $3 AND tenant_id = $4`, [checked.latitude, checked.longitude, req.params.id, req.user.tenant_id])
+      return res.json({ mapLink: buildMapLink(checked.latitude, checked.longitude, zoom), saved: true })
+    } catch (e) { return res.status(500).json({ error: e.message }) }
+  }
+  try {
+    const p = await pool.query(`SELECT latitude, longitude FROM properties WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (p.rows.length === 0 || p.rows[0].latitude == null) return res.status(404).json({ error: 'Imóvel sem coordenadas. Informe latitude e longitude para gerar o link.' })
+    res.json({ mapLink: buildMapLink(p.rows[0].latitude, p.rows[0].longitude, zoom), saved: false })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.get('/properties/:id/map', authenticateToken, authorize('property:read'), async (req, res) => {
+  try {
+    const p = await pool.query(`SELECT latitude, longitude FROM properties WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (p.rows.length === 0 || p.rows[0].latitude == null) return res.status(404).json({ error: 'Imóvel sem coordenadas. Use POST /properties/:id/map-link com latitude/longitude.' })
+    res.redirect(buildMapLink(p.rows[0].latitude, p.rows[0].longitude, req.query.zoom))
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+/* ── Alertas de busca salva (modo interno/dry-run por padrão) ── */
+app.patch('/saved-searches/:id/alerts', authenticateToken, authorize('lead:write'), async (req, res) => {
+  const settings = normalizeAlertSettings(req.body || {})
+  try {
+    const own = await pool.query(`SELECT id, name FROM saved_searches WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (own.rows.length === 0) return res.status(404).json({ error: 'Busca salva não encontrada neste tenant.' })
+    const { rows } = await pool.query(
+      `UPDATE saved_searches SET alert_settings = $1, updated_at = NOW() WHERE id = $2 RETURNING id, name, alert_settings`,
+      [JSON.stringify(settings), req.params.id])
+    res.json({ ...rows[0], alert_settings: settings, note: settings.dryRun ? 'Modo interno: alertas aparecem em /alerts — nada é enviado externamente.' : 'Canal externo configurado; confirme o provedor antes de ativar.' })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.get('/alerts', authenticateToken, authorize('lead:read'), async (req, res) => {
+  try {
+    const searches = await pool.query(`SELECT id, name, note, filters, alert_settings FROM saved_searches WHERE tenant_id = $1 AND alert_settings->>'enabled' = 'true'`, [req.user.tenant_id])
+    const alerts = []
+    for (const s of searches.rows) {
+      const settings = s.alert_settings || {}
+      const criteria = parseSearchNote(s.note || '')
+      for (const k of ['areas', 'types', 'max_price', 'max_rent', 'min_beds', 'max_condo']) {
+        if (s.filters && s.filters[k] !== undefined && s.filters[k] !== null) criteria[k] = s.filters[k]
+      }
+      const { rows } = await pool.query(`SELECT ${PROP_FIELDS} FROM properties WHERE tenant_id = $1 AND status = 'disponivel'`, [req.user.tenant_id])
+      const matches = rows
+        .map(p => ({ ...p, ...matchProperty(p, criteria) }))
+        .filter(p => p.score >= (settings.minScore || 70))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 5)
+      if (matches.length) alerts.push({ savedSearchId: s.id, name: s.name, minScore: settings.minScore || 70, channel: settings.channel, dryRun: settings.dryRun !== false, matches: matches.map(m => ({ ref: m.ref, area: m.area, price: m.price, score: m.score })) })
+    }
+    res.json({ count: alerts.length, alerts, note: 'Alertas em modo interno — nada é enviado fora do app sem provedor configurado.' })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+/* ── Relatório imprimível dos insights (Ctrl+P → PDF) ── */
+app.get('/insights/report.html', authenticateToken, authorize('property:read'), async (req, res) => {
+  try {
+    const tenant = await pool.query(`SELECT name FROM tenants WHERE id = $1`, [req.user.tenant_id])
+    const { rows } = await pool.query(`SELECT ${PROP_FIELDS} FROM properties WHERE tenant_id = $1`, [req.user.tenant_id])
+    const insights = computeInsights(rows)
+    res.type('html').send(renderInsightsReport({ tenantName: tenant.rows[0]?.name || 'Imob Smart', insights, results: rows }))
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 
 app.get('/leads', authenticateToken, authorize('lead:read'), async (req, res) => {
   try {
@@ -1285,6 +1358,7 @@ app.listen(PORT, async () => {
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS calendar_token TEXT`)
     await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS users_calendar_token_idx ON users(calendar_token) WHERE calendar_token IS NOT NULL`)
     await pool.query(`ALTER TABLE leases ADD COLUMN IF NOT EXISTS applicant_phone VARCHAR(20)`)
+    await pool.query(`ALTER TABLE saved_searches ADD COLUMN IF NOT EXISTS alert_settings JSONB NOT NULL DEFAULT '{}'`)
     console.log('✅ Colunas complementares prontas')
   } catch (e) { console.error('Colunas:', e.message) }
   try { await rentals.ensureTables(); console.log('✅ Tabelas de locação prontas') } catch (e) { console.error('Locação:', e.message) }
