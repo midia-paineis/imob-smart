@@ -957,6 +957,189 @@ showApp();
 </body></html>`)
 })
 
+/* ── Complementos: campanhas, upload de fotos, feeds, cobranças, triagem, calendário, tenants ── */
+app.get('/campaigns', authenticateToken, authorize('campaign:read'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(`SELECT id, name, kind, status, goal, created_at FROM campaigns WHERE tenant_id = $1 ORDER BY created_at DESC`, [req.user.tenant_id])
+    res.json(rows)
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/campaigns', authenticateToken, authorize('campaign:write'), async (req, res) => {
+  const { name, kind = 'venda', goal = 'lead' } = req.body || {}
+  if (!name || String(name).trim().length < 3) return res.status(400).json({ error: 'Informe o nome da campanha (mín. 3 caracteres).' })
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO campaigns (tenant_id, name, kind, goal) VALUES ($1,$2,$3,$4) RETURNING id, name, kind, status, goal, created_at`,
+      [req.user.tenant_id, String(name).trim(), String(kind).slice(0, 50), String(goal).slice(0, 50)])
+    res.status(201).json(rows[0])
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Upload de foto via base64 (até 2 MB decodificados), fica não autorizada por padrão
+app.post('/properties/:id/photos', authenticateToken, authorize('property:write'), async (req, res) => {
+  const { filename, mime, dataBase64 } = req.body || {}
+  if (!filename || !/^[\w.\- ]{1,120}$/.test(String(filename))) return res.status(400).json({ error: 'filename inválido.' })
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(mime)) return res.status(400).json({ error: 'mime precisa ser image/jpeg, image/png ou image/webp.' })
+  const buf = Buffer.from(String(dataBase64 || ''), 'base64')
+  if (!buf.length || buf.length > 2 * 1024 * 1024) return res.status(400).json({ error: 'Imagem precisa ter entre 1 byte e 2 MB.' })
+  try {
+    const owner = await pool.query(`SELECT id FROM properties WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (owner.rows.length === 0) return res.status(404).json({ error: 'Imóvel não encontrado neste tenant.' })
+    const dir = process.env.PHOTOS_DIR || '/tmp/imob-photos'
+    const fs = require('node:fs')
+    fs.mkdirSync(dir, { recursive: true })
+    const name = require('node:crypto').randomUUID() + '-' + String(filename).replace(/[^\w.\-]/g, '_')
+    fs.writeFileSync(require('node:path').join(dir, name), buf)
+    // URL relativa servida por /public/photos/:file
+    const url = `/public/photos/${encodeURIComponent(name)}`
+    const { rows } = await pool.query(
+      `INSERT INTO property_media (tenant_id, property_id, url, authorized) VALUES ($1,$2,$3,FALSE) RETURNING id, property_id, url, authorized, created_at`,
+      [req.user.tenant_id, req.params.id, url])
+    res.status(201).json({ ...rows[0], note: 'Foto salva e não autorizada. Use /properties/:id/media/:mediaId/authorize para liberar.' })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.get('/public/photos/:file', async (req, res) => {
+  try {
+    const dir = process.env.PHOTOS_DIR || '/tmp/imob-photos'
+    const name = require('node:path').basename(String(req.params.file))
+    res.sendFile(require('node:path').join(dir, name), { maxAge: '1h' }, err => { if (err && !res.headersSent) res.status(404).send('Foto não encontrada.') })
+  } catch { res.status(404).send('Foto não encontrada.') }
+})
+
+// Feed CSV (planilhas) — só disponíveis com versão aprovada
+app.get('/public/feed.csv', async (req, res) => {
+  const tenant = String(req.query.tenant || 'piloto')
+  try {
+    const t = await pool.query(`SELECT id FROM tenants WHERE slug = $1`, [tenant])
+    if (t.rows.length === 0) return res.status(404).send('Catálogo não encontrado.')
+    const catalog = await approvedCatalog(t.rows[0].id)
+    const lines = ['ref;tipo;bairro;cidade;uf;preco;quartos;condominio;elevador;vaga;conferido_em']
+    for (const { facts } of catalog) {
+      lines.push([facts.ref, facts.type, facts.area, facts.city, facts.uf, facts.price ?? '', facts.beds ?? '', facts.fee ?? '', facts.elevator ?? '', facts.garage ?? '', facts.conferenceDate ?? ''].join(';'))
+    }
+    res.set('Content-Type', 'text/csv; charset=utf-8').set('Content-Disposition', 'attachment; filename="catalogo.csv"').send('﻿' + lines.join('\n'))
+  } catch { res.status(500).send('Não foi possível gerar o feed.') }
+})
+
+// Feed XML (integrações) — mesma política do catálogo
+app.get('/public/feed.xml', async (req, res) => {
+  const tenant = String(req.query.tenant || 'piloto')
+  const escX = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  try {
+    const t = await pool.query(`SELECT id FROM tenants WHERE slug = $1`, [tenant])
+    if (t.rows.length === 0) return res.status(404).send('Catálogo não encontrado.')
+    const catalog = await approvedCatalog(t.rows[0].id)
+    const items = catalog.map(({ facts }) =>
+      `  <listing>\n    <ref>${escX(facts.ref)}</ref>\n    <type>${escX(facts.type)}</type>\n    <area>${escX(facts.area)}</area>\n    <city>${escX(facts.city)}</city>\n    <price>${escX(facts.price)}</price>\n    ${facts.photos.map(u => `<photo>${escX(u)}</photo>`).join('\n    ')}\n  </listing>`).join('\n')
+    res.type('application/xml').send(`<?xml version="1.0" encoding="UTF-8"?>\n<listings tenant="${escX(tenant)}">\n${items}\n</listings>`)
+  } catch { res.status(500).send('Não foi possível gerar o feed.') }
+})
+
+// Cobranças atrasadas com dias de atraso
+app.get('/charges/overdue', authenticateToken, authorize('lease:read'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(`
+      SELECT c.id, c.seq, c.due_date, c.amount, c.status, l.applicant_name, p.ref AS property_ref,
+        (CURRENT_DATE - c.due_date) AS days_overdue
+      FROM charges c JOIN leases l ON l.id = c.lease_id JOIN properties p ON p.id = l.property_id
+      WHERE c.tenant_id = $1 AND c.status = 'pendente' AND c.due_date < CURRENT_DATE
+      ORDER BY c.due_date ASC`, [req.user.tenant_id])
+    res.json(rows)
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Lembrete manual de cobrança via wa.me (mesmo fluxo assistido dos leads)
+app.post('/charges/:id/remind', authenticateToken, authorize('lease:write'), async (req, res) => {
+  try {
+    const c = await pool.query(`
+      SELECT c.id, c.amount, c.due_date, l.applicant_name, l.applicant_phone, l.id AS lease_id
+      FROM charges c JOIN leases l ON l.id = c.lease_id
+      WHERE c.id = $1 AND c.tenant_id = $2 AND c.status = 'pendente'`, [req.params.id, req.user.tenant_id])
+    if (c.rows.length === 0) return res.status(404).json({ error: 'Cobrança não encontrada ou já paga.' })
+    const row = c.rows[0]
+    if (!row.applicant_phone) return res.status(400).json({ error: 'Contrato sem telefone do locatário.' })
+    const text = `Olá, ${row.applicant_name}. Lembrete: a parcela ${row.due_date} de ${Number(row.amount).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 })} está em aberto. Qualquer dúvida, estamos à disposição.`
+    const link = buildWaMeLink({ phone: row.applicant_phone, text })
+    await pool.query(`INSERT INTO manual_actions (tenant_id, lead_id, channel, action, created_by) VALUES ($1, NULL, 'whatsapp', 'link_gerado', $2)`, [req.user.tenant_id, req.user.sub || null])
+    res.json({ link, mode: 'manual', message: 'Revise e envie manualmente. O app não confirma o envio.' })
+  } catch (e) { res.status(400).json({ error: e.message }) }
+})
+
+// Triagem objetiva do locatário — registra checklist, decisão fica sempre com o humano
+app.post('/leases/:id/screening', authenticateToken, authorize('lease:write'), async (req, res) => {
+  const { checklist = {}, consent, notes = '' } = req.body || {}
+  if (consent !== true) return res.status(400).json({ error: 'Triagem exige consent=true do candidato.' })
+  const boolKeys = ['renda_comprovada', 'documentos_ok', 'fiador_ou_caucao', 'referencias_ok']
+  const clean = {}
+  for (const k of boolKeys) clean[k] = checklist[k] === true
+  try {
+    const l = await pool.query(`SELECT id FROM leases WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (l.rows.length === 0) return res.status(404).json({ error: 'Contrato não encontrado neste tenant.' })
+    const passed = boolKeys.every(k => clean[k])
+    const { rows } = await pool.query(
+      `INSERT INTO audit_events (tenant_id, user_id, action, target_type, target_id, details) VALUES ($1,$2,'lease:screening','lease',$3,$4) RETURNING id, created_at`,
+      [req.user.tenant_id, req.user.sub || null, req.params.id, JSON.stringify({ checklist: clean, consent, notes: String(notes).slice(0, 500), passed, decidedBy: 'humano' })])
+    res.status(201).json({ screeningId: rows[0].id, checklist: clean, passed, decision: 'pendente — decisão final é humana' })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Calendário ICS privado — vistorias, início/fim de contrato e vencimentos
+app.post('/me/calendar-token', authenticateToken, async (req, res) => {
+  try {
+    const ct = require('node:crypto').randomBytes(24).toString('hex')
+    await pool.query(`UPDATE users SET calendar_token = $3 WHERE id = $1 AND tenant_id = $2`, [req.user.sub, req.user.tenant_id, ct])
+    const base = process.env.PUBLIC_BASE_URL || `https://${req.headers.host}`
+    res.json({ url: `${base}/calendar.ics?ct=${ct}`, message: 'Adicione no Google Calendar: Outras agendas → + → Do URL.' })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.get('/calendar.ics', async (req, res) => {
+  try {
+    const u = await pool.query(`SELECT id, tenant_id FROM users WHERE calendar_token = $1`, [String(req.query.ct || '')])
+    if (u.rows.length === 0) return res.status(404).send('Token de calendário inválido.')
+    const tenantId = u.rows[0].tenant_id
+    const events = []
+    const insp = await pool.query(`SELECT i.*, p.ref FROM inspections i JOIN properties p ON p.id = i.property_id WHERE i.tenant_id = $1 AND i.scheduled_at IS NOT NULL`, [tenantId])
+    for (const i of insp.rows) events.push({ dt: i.scheduled_at, uid: i.id, sum: `Vistoria ${i.kind} · ${i.ref}` })
+    const leases = await pool.query(`SELECT l.*, p.ref FROM leases l JOIN properties p ON p.id = l.property_id WHERE l.tenant_id = $1`, [tenantId])
+    for (const l of leases.rows) {
+      if (l.start_date) events.push({ dt: l.start_date + 'T09:00:00Z', uid: 'start-' + l.id, sum: `Início contrato · ${l.ref}` })
+      if (l.end_date) events.push({ dt: l.end_date + 'T09:00:00Z', uid: 'end-' + l.id, sum: `Fim contrato · ${l.ref}` })
+    }
+    const ch = await pool.query(`SELECT c.*, l.applicant_name FROM charges c JOIN leases l ON l.id = c.lease_id WHERE c.tenant_id = $1`, [tenantId])
+    for (const c of ch.rows) events.push({ dt: c.due_date + 'T12:00:00Z', uid: 'chg-' + c.id, sum: `Vencimento parcela · ${c.applicant_name}` })
+    const fmt = d => String(d).replace(/[-:]/g, '').slice(0, 15) + 'Z'
+    const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//ImobSmart//PT-BR', 'CALSCALE:GREGORIAN',
+      ...events.flatMap(e => ['BEGIN:VEVENT', `UID:${e.uid}@imobsmart`, `DTSTAMP:${fmt(new Date().toISOString())}`, `DTSTART:${fmt(e.dt)}`, `SUMMARY:${String(e.sum).replace(/[,;]/g, ' ')}`, 'END:VEVENT']),
+      'END:VCALENDAR'].join('\r\n')
+    res.type('text/calendar').send(ics)
+  } catch { res.status(500).send('Não foi possível gerar o calendário.') }
+})
+
+// Multi-tenant: owner cria nova imobiliária com admin próprio
+app.post('/tenants', authenticateToken, authorize('user:write'), async (req, res) => {
+  const { slug, name, adminEmail, adminPassword } = req.body || {}
+  if (!/^[a-z0-9-]{3,60}$/.test(String(slug || ''))) return res.status(400).json({ error: 'slug precisa ser letras minúsculas, números e hífen (3–60).' })
+  if (!name || String(name).trim().length < 3) return res.status(400).json({ error: 'Informe o nome da imobiliária.' })
+  if (!/^\S+@\S+\.\S+$/.test(String(adminEmail || ''))) return res.status(400).json({ error: 'E-mail do administrador inválido.' })
+  if (String(adminPassword || '').length < 8) return res.status(400).json({ error: 'Senha do administrador precisa ter ao menos 8 caracteres.' })
+  try {
+    const exists = await pool.query(`SELECT 1 FROM tenants WHERE slug = $1`, [slug])
+    if (exists.rows.length) return res.status(409).json({ error: 'Já existe uma imobiliária com esse slug.' })
+    const t = (await pool.query(`INSERT INTO tenants (slug, name) VALUES ($1,$2) RETURNING id, slug, name`, [slug, String(name).trim()])).rows[0]
+    const hash = await hashPassword(adminPassword)
+    await pool.query(`INSERT INTO users (tenant_id, email, password_hash, role) VALUES ($1,$2,$3,'owner')`, [t.id, String(adminEmail).toLowerCase(), hash])
+    for (const channel of ['instagram', 'facebook', 'whatsapp']) {
+      const settings = defaultChannelSettings(channel)
+      await pool.query(`INSERT INTO channel_settings (tenant_id, channel, mode, daily_limit, approval_required, window_start, window_end, paid_templates_ack) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`,
+        [t.id, channel, settings.mode, settings.dailyLimit, settings.approvalRequired, settings.windowStart, settings.windowEnd, settings.paidTemplatesAck])
+    }
+    res.status(201).json({ tenant: { id: t.id, slug: t.slug, name: t.name }, admin: { email: adminEmail.toLowerCase(), role: 'owner' }, message: 'Imobiliária criada com admin owner e canais desligados.' })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 /* ── Sincronização de migração simples ── */
 // Locação completa (Sprint 5): contratos, cobranças, manutenção, vistorias, renovações
 const rentals = registerRentalsRoutes({ app, pool, authenticateToken, authorize })
@@ -966,6 +1149,12 @@ const rentals = registerRentalsRoutes({ app, pool, authenticateToken, authorize 
 app.listen(PORT, async () => {
   console.log(`🚀 Servidor rodando em http://localhost:${PORT}`)
   await initDB()
+  try {
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS calendar_token TEXT`)
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS users_calendar_token_idx ON users(calendar_token) WHERE calendar_token IS NOT NULL`)
+    await pool.query(`ALTER TABLE leases ADD COLUMN IF NOT EXISTS applicant_phone VARCHAR(20)`)
+    console.log('✅ Colunas complementares prontas')
+  } catch (e) { console.error('Colunas:', e.message) }
   try { await rentals.ensureTables(); console.log('✅ Tabelas de locação prontas') } catch (e) { console.error('Locação:', e.message) }
   console.log('✅ Migração e seed concluídas')
 })

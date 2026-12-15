@@ -130,15 +130,15 @@ function registerRentalsRoutes({ app, pool, authenticateToken, authorize }) {
 
   // rotas
   app.post('/leases', authenticateToken, authorize('lease:write'), async (req, res) => {
-    const { property_id, lead_id, applicant_name, value, start_date, months = 12, create_charges = true } = req.body || {}
+    const { property_id, lead_id, applicant_name, applicant_phone, value, start_date, months = 12, create_charges = true } = req.body || {}
     const err = validateLeaseInput({ property_id, applicant_name, value, start_date, months })
     if (err) return res.status(400).json({ error: err })
     try {
       const p = await pool.query(`SELECT id FROM properties WHERE id = $1 AND tenant_id = $2`, [property_id, req.user.tenant_id])
       if (p.rows.length === 0) return res.status(404).json({ error: 'Imóvel não encontrado neste tenant.' })
       const lease = (await pool.query(
-        `INSERT INTO leases (tenant_id, property_id, lead_id, applicant_name, value, start_date, months, status) VALUES ($1,$2,$3,$4,$5,$6,$7,'rascunho') RETURNING *`,
-        [req.user.tenant_id, property_id, lead_id || null, String(applicant_name).trim(), Number(value), start_date, Number(months)]
+        `INSERT INTO leases (tenant_id, property_id, lead_id, applicant_name, applicant_phone, value, start_date, months, status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'rascunho') RETURNING *`,
+        [req.user.tenant_id, property_id, lead_id || null, String(applicant_name).trim(), applicant_phone ? String(applicant_phone).replace(/\D/g, '').slice(0, 20) : null, Number(value), start_date, Number(months)]
       )).rows[0]
       if (create_charges) {
         const charges = buildMonthlyCharges(start_date, Number(value), Number(months))
