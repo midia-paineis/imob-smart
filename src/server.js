@@ -1,5 +1,4 @@
 const express = require('express')
-const crypto = require('node:crypto')
 const { Pool } = require('pg')
 const { hasPermission, hashPassword, verifyPassword, createToken, verifyToken } = require('./auth')
 const { parseSearchNote, matchProperty } = require('./search')
