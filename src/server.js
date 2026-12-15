@@ -1110,7 +1110,7 @@ app.get('/calendar.ics', async (req, res) => {
     }
     const ch = await pool.query(`SELECT c.*, l.applicant_name FROM charges c JOIN leases l ON l.id = c.lease_id WHERE c.tenant_id = $1`, [tenantId])
     for (const c of ch.rows) events.push({ dt: c.due_date + 'T12:00:00Z', uid: 'chg-' + c.id, sum: `Vencimento parcela · ${c.applicant_name}` })
-    const fmt = d => String(d).replace(/[-:]/g, '').slice(0, 15) + 'Z'
+    const fmt = d => { const iso = (d instanceof Date ? d.toISOString() : new Date(d).toISOString()); return iso.replace(/[-:]/g, '').slice(0, 15) + 'Z' }
     const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//ImobSmart//PT-BR', 'CALSCALE:GREGORIAN',
       ...events.flatMap(e => ['BEGIN:VEVENT', `UID:${e.uid}@imobsmart`, `DTSTAMP:${fmt(new Date().toISOString())}`, `DTSTART:${fmt(e.dt)}`, `SUMMARY:${String(e.sum).replace(/[,;]/g, ' ')}`, 'END:VEVENT']),
       'END:VCALENDAR'].join('\r\n')
