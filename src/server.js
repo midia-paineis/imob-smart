@@ -9,6 +9,7 @@ const { buildUtm, sendGa4Event } = require('./analytics')
 const {
   buildWaMeLink, defaultChannelSettings, validateChannelSettings, costZone,
 } = require('./social')
+const { registerRentalsRoutes } = require('./rentals')
 
 // Configuração segura — ler de env; nunca commitar .env
 const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/imob_smart'
@@ -827,13 +828,145 @@ app.get('/usage', authenticateToken, authorize('campaign:read'), async (req, res
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
+/* ── Página inicial e painel web ── */
+app.get('/', (_req, res) => {
+  res.type('html').send(`<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Imob Smart</title>
+<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3rem auto;padding:0 1.2rem;color:#16212e;background:#fafbfc}
+h1{margin-bottom:.2em}code{background:#e3f2ee;padding:.15em .4em;border-radius:4px}
+ul{line-height:2}a{color:#0e6e5c}.card{background:#fff;border:1px solid #d9e1ea;border-radius:10px;padding:1.2rem 1.5rem;margin:1rem 0}</style>
+</head><body>
+<h1>Imob Smart</h1>
+<p>API da plataforma imobiliária — CRM, busca, campanhas e locação.</p>
+<div class="card"><strong>Status:</strong> operacional · <a href="/health">/health</a> · <a href="/ready">/ready</a></div>
+<div class="card"><strong>Painel do corretor:</strong> <a href="/app">abrir /app</a> (login com usuário e senha)</div>
+<div class="card"><strong>Principais endpoints</strong>
+<ul>
+<li><code>POST /auth/signup</code> · <code>POST /auth/login</code></li>
+<li><code>GET/POST /properties</code> · <code>GET /search?note=...</code></li>
+<li><code>GET/POST /leads</code> · <code>GET /timeline</code></li>
+<li><code>POST /leases</code> · <code>GET /leases</code> · <code>POST /charges/:id/pay</code></li>
+<li><code>GET /channel-settings</code> · <code>GET /usage</code></li>
+<li><code>GET /public/catalog.json?tenant=piloto</code></li>
+</ul></div>
+</body></html>`)
+})
+
+app.get('/app', (_req, res) => {
+  res.type('html').send(`<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Imob Smart — Painel</title>
+<style>
+:root{--bg:#f6f8fa;--card:#fff;--fg:#16212e;--mut:#5a6b7e;--line:#d9e1ea;--acc:#0e6e5c;--accs:#e3f2ee;--warn:#9a5b12;--warns:#fdf3e4;--ok:#1a7a3a}
+*{box-sizing:border-box}body{font-family:system-ui,sans-serif;margin:0;background:var(--bg);color:var(--fg);padding:1.2rem;max-width:960px;margin-inline:auto}
+h1{font-size:1.4rem;margin:.2em 0 .8em}h2{font-size:1.05rem;margin:1.6em 0 .6em}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:1rem 1.2rem;margin:.8rem 0}
+.row{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center}
+input,button,select{font:inherit;padding:.5rem .7rem;border:1px solid var(--line);border-radius:8px;background:#fff}
+button{background:var(--acc);color:#fff;border:none;cursor:pointer}button.sec{background:var(--accs);color:var(--acc)}
+button:disabled{opacity:.5;cursor:default}
+table{width:100%;border-collapse:collapse;font-size:.9rem;margin-top:.5rem}
+th,td{text-align:left;padding:.45rem .6rem;border-bottom:1px solid var(--line)}
+th{background:var(--accs)}tr:last-child td{border-bottom:none}
+.mut{color:var(--mut);font-size:.85rem}.pill{display:inline-block;padding:.1em .6em;border-radius:999px;font-size:.78rem;font-weight:600}
+.pill.ok{background:var(--accs);color:var(--acc)}.pill.warn{background:var(--warns);color:var(--warn)}
+#msg{margin:.6rem 0;padding:.6rem .9rem;border-radius:8px;display:none}
+#msg.err{display:block;background:#fbeaea;color:#a52a2a}#msg.info{display:block;background:var(--accs);color:var(--acc)}
+.grid{display:grid;gap:.8rem;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
+.kpi{font-size:1.6rem;font-weight:700}.kpi small{font-size:.8rem;color:var(--mut);font-weight:400}
+@media(max-width:560px){table{display:block;overflow-x:auto}}
+</style></head><body>
+<div id="authView">
+  <h1>Imob Smart — Painel</h1>
+  <div class="card">
+    <div class="row"><input id="email" type="email" placeholder="e-mail" autocomplete="username" style="min-width:220px">
+    <input id="pass" type="password" placeholder="senha" autocomplete="current-password" style="min-width:160px">
+    <button id="btnLogin">Entrar</button></div>
+    <p class="mut">Sem conta? O primeiro cadastro vira owner: <button class="sec" id="btnSignup">Criar conta</button></p>
+  </div>
+</div>
+<div id="appView" hidden>
+  <div class="row" style="justify-content:space-between"><h1>Imob Smart — Painel</h1>
+  <div class="row"><span id="whoami" class="mut"></span><button class="sec" id="btnLogout">Sair</button></div></div>
+  <div id="msg"></div>
+  <div class="grid" id="kpis"></div>
+  <h2>Imóveis</h2>
+  <div class="card"><div class="row">
+    <input id="pRef" placeholder="ref (A12)" style="max-width:90px">
+    <input id="pArea" placeholder="bairro" style="max-width:130px">
+    <input id="pPrice" placeholder="preço (inteiros)" type="number" min="0" style="max-width:140px">
+    <input id="pCity" placeholder="cidade" style="max-width:130px">
+    <button id="btnProp">Cadastrar</button>
+    <span class="mut">· busca:</span><input id="qNote" placeholder="apartamento no Centro até 500 mil" style="flex:1;min-width:200px">
+    <button id="btnSearch" class="sec">Buscar</button></div>
+    <div id="propList"></div>
+  </div>
+  <h2>Leads</h2>
+  <div class="card"><div class="row">
+    <input id="lName" placeholder="nome" style="max-width:150px">
+    <input id="lPhone" placeholder="telefone 5511..." style="max-width:150px">
+    <label class="mut"><input type="checkbox" id="lConsent"> consentimento</label>
+    <button id="btnLead">Registrar</button></div>
+    <div id="leadList"></div>
+  </div>
+  <h2>Locação</h2>
+  <div class="card"><div class="row">
+    <input id="leApp" placeholder="locatário" style="max-width:150px">
+    <input id="leVal" placeholder="aluguel (inteiros)" type="number" min="1" style="max-width:140px">
+    <input id="leStart" type="date" style="max-width:150px">
+    <span class="mut">imóvel:</span><select id="leProp" style="max-width:160px"></select>
+    <button id="btnLease">Criar contrato (12x)</button></div>
+    <div id="leaseList"></div>
+  </div>
+  <h2>Canais e uso</h2>
+  <div class="card"><div id="chanList"></div><div id="usageBox" class="mut" style="margin-top:.6rem"></div></div>
+</div>
+<script>
+const $=id=>document.getElementById(id);let TOKEN=sessionStorage.getItem('tok')||'';let BASE='';
+const msg=(t,cls)=>{const m=$('msg');m.textContent=t;m.className=cls||'';if(t){setTimeout(()=>{m.className='';m.textContent=''},4000)}};
+const api=async(p,opt={})=>{const r=await fetch(BASE+p,{...opt,headers:{'Content-Type':'application/json',...(TOKEN?{Authorization:'Bearer '+TOKEN}:{}),...(opt.headers||{})}});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j};
+const brl=v=>v==null?'—':Number(v).toLocaleString('pt-BR',{style:'currency',currency:'BRL',maximumFractionDigits:0});
+function saveTok(t){TOKEN=t;t?sessionStorage.setItem('tok',t):sessionStorage.removeItem('tok')}
+function showApp(){ $('authView').hidden=!!TOKEN; $('appView').hidden=!TOKEN; if(TOKEN){loadAll()} }
+async function loadAll(){ try{
+  const [props,leads,leases,chan,usage]=await Promise.all([api('/properties'),api('/leads'),api('/leases'),api('/channel-settings'),api('/usage')]);
+  renderKpis(props,leads,leases,usage); renderProps(props); renderLeads(leads); renderLeases(leases);
+  $('leProp').innerHTML=props.map(p=>'<option value="'+p.id+'">'+(p.ref||'?')+' · '+(p.area||'')+'</option>').join('')||'<option value="">cadastre um imóvel</option>';
+  $('chanList').innerHTML=chan.channels.map(c=>'<span class="pill '+(c.mode==='off'?'warn':'ok')+'">'+c.channel+': '+c.mode+'</span> ').join('');
+  $('usageBox').textContent='Uso do mês ('+usage.month+'): zona '+usage.zone+' · manuais '+usage.manualSends+' · automáticas '+usage.autoPosts+' · '+(usage.detail||'');
+ }catch(e){msg(e.message,'err')}}
+function renderKpis(p,l,ls,u){$('kpis').innerHTML=[['Imóveis',p.length],['Leads',l.length],['Contratos',ls.length],['Zona de custo',u.zone]].map(([k,v])=>'<div class="card"><div class="kpi">'+v+' <small>'+k+'</small></div></div>').join('')}
+function renderProps(rows){$('propList').innerHTML=rows.length?'<table><tr><th>Ref</th><th>Bairro</th><th>Tipo</th><th>Preço</th><th>Status</th></tr>'+rows.map(p=>'<tr><td>'+(p.ref||'')+'</td><td>'+(p.area||'')+'</td><td>'+(p.type||'')+'</td><td>'+brl(p.price)+'</td><td>'+(p.status||'')+'</td></tr>').join('')+'</table>':'<p class="mut">Nenhum imóvel ainda.</p>'}
+function renderLeads(rows){$('leadList').innerHTML=rows.length?'<table><tr><th>Nome</th><th>Telefone</th><th>Origem</th><th>Consent.</th><th>Status</th><th></th></tr>'+rows.map(l=>'<tr><td>'+(l.name||'')+'</td><td>'+(l.phone||'')+'</td><td>'+(l.source||'')+'</td><td>'+(l.consent?'sim':'não')+'</td><td>'+(l.status||'')+'</td><td>'+(l.consent?'<button class="sec" onclick="waLink(\\\''+l.id+'\\\')">Link WhatsApp</button>':'')+'</td></tr>').join('')+'</table>':'<p class="mut">Nenhum lead ainda.</p>'}
+window.waLink=async id=>{try{const r=await api('/leads/'+id+'/manual-contact-link',{method:'POST',body:JSON.stringify({})});await api('/manual-actions/'+r.actionId+'/clicked',{method:'POST',body:'{}'});window.open(r.link,'_blank');msg('Link aberto — revise e envie no WhatsApp. Registre a resposta no painel.','info')}catch(e){msg(e.message,'err')}}
+function renderLeases(rows){$('leaseList').innerHTML=rows.length?'<table><tr><th>Locatário</th><th>Imóvel</th><th>Valor</th><th>Início</th><th>Status</th><th>Parcelas</th><th></th></tr>'+rows.map(l=>'<tr><td>'+(l.applicant_name||'')+'</td><td>'+(l.property_ref||'')+'</td><td>'+brl(l.value)+'</td><td>'+(l.start_date||'')+'</td><td>'+(l.status||'')+'</td><td>'+(l.pending_charges!=null?l.pending_charges+' em aberto · '+brl(l.paid_total)+' pago':'—')+'</td><td>'+rentalActions(l)+'</td></tr>').join('')+'</table>':'<p class="mut">Nenhum contrato ainda.</p>'}
+function rentalActions(l){let h='';if(l.status==='rascunho')h+='<button class="sec" onclick="leaseAct(\\\''+l.id+'\\\',\\\'activate\\\')">Ativar</button> ';if(l.status==='ativa')h+='<button class="sec" onclick="payFirst(\\\''+l.id+'\\\')">Registrar 1º pagamento</button>';return h}
+window.leaseAct=async(id,act)=>{try{await api('/leases/'+id+'/'+act,{method:'POST',body:JSON.stringify({})});msg('Contrato atualizado.','info');loadAll()}catch(e){msg(e.message,'err')}}
+window.payFirst=async id=>{try{const ls=await api('/leases');const l=ls.find(x=>x.id===id);msg('Abra /leases para registrar pagamento da cobrança.','info');loadAll()}catch(e){msg(e.message,'err')}}
+$('btnLogin').onclick=async()=>{try{const r=await api('/auth/login',{method:'POST',body:JSON.stringify({email:$('email').value,password:$('pass').value})});saveTok(r.token);showApp();msg('Bem-vinda(o)!','info')}catch(e){msg(e.message,'err')}};
+$('btnSignup').onclick=async()=>{try{const r=await api('/auth/signup',{method:'POST',body:JSON.stringify({email:$('email').value,password:$('pass').value,role:'owner'})});saveTok(r.token);showApp();msg('Conta criada.','info')}catch(e){msg(e.message,'err')}};
+$('btnLogout').onclick=()=>{saveTok('');showApp()};
+$('btnProp').onclick=async()=>{try{await api('/properties',{method:'POST',body:JSON.stringify({ref:$('pRef').value,area:$('pArea').value,price:Number($('pPrice').value),city:$('pCity').value||'Itapetininga'})});msg('Imóvel cadastrado.','info');loadAll()}catch(e){msg(e.message,'err')}};
+$('btnSearch').onclick=async()=>{try{const r=await api('/search?note='+encodeURIComponent($('qNote').value));renderProps(r.results.map(x=>({...x,score:x.score+' pts'})));msg(r.results.length+' resultado(s). Top: '+brl(r.results[0]?.price)+' — '+((r.results[0]?.matched||[]).slice(0,2).join('; ')||'sem aderência'),'info')}catch(e){msg(e.message,'err')}};
+$('btnLead').onclick=async()=>{try{await api('/leads',{method:'POST',body:JSON.stringify({name:$('lName').value,phone:$('lPhone').value.replace(/\\D/g,''),consent:$('lConsent').checked,source:'painel'})});msg('Lead registrado.','info');loadAll()}catch(e){msg(e.message,'err')}};
+$('btnLease').onclick=async()=>{try{await api('/leases',{method:'POST',body:JSON.stringify({property_id:$('leProp').value,applicant_name:$('leApp').value,value:Number($('leVal').value),start_date:$('leStart').value,months:12})});msg('Contrato criado em rascunho com 12 cobranças.','info');loadAll()}catch(e){msg(e.message,'err')}};
+$('pass').addEventListener('keydown',e=>{if(e.key==='Enter')$('btnLogin').click()});
+showApp();
+</script>
+</body></html>`)
+})
+
 /* ── Sincronização de migração simples ── */
+// Locação completa (Sprint 5): contratos, cobranças, manutenção, vistorias, renovações
+const rentals = registerRentalsRoutes({ app, pool, authenticateToken, authorize })
 // Node CLI: `node src/migrations-runner.js up`
 // Para este demo, basta rodar initDB uma vez.
 
 app.listen(PORT, async () => {
   console.log(`🚀 Servidor rodando em http://localhost:${PORT}`)
   await initDB()
+  try { await rentals.ensureTables(); console.log('✅ Tabelas de locação prontas') } catch (e) { console.error('Locação:', e.message) }
   console.log('✅ Migração e seed concluídas')
 })
 

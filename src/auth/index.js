@@ -7,6 +7,9 @@ const ROLES = {
     'property:read', 'property:write', 'property:delete',
     'lead:read', 'lead:write', 'lead:assign',
     'campaign:read', 'campaign:write', 'campaign:approve', 'campaign:publish',
+    'lease:read', 'lease:write',
+    'maintenance:read', 'maintenance:write',
+    'inspection:read', 'inspection:write',
     'user:read', 'user:write',
     'audit:read',
   ],
@@ -14,12 +17,18 @@ const ROLES = {
     'property:read',
     'lead:read', 'lead:write',
     'campaign:read',
+    'lease:read', 'lease:write',
+    'maintenance:read', 'maintenance:write',
+    'inspection:read', 'inspection:write',
     'user:read:self',
   ],
   viewer: [
     'property:read',
     'lead:read',
     'campaign:read',
+    'lease:read',
+    'maintenance:read',
+    'inspection:read',
   ],
 }
 
