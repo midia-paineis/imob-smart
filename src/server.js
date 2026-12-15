@@ -853,6 +853,26 @@ ul{line-height:2}a{color:#0e6e5c}.card{background:#fff;border:1px solid #d9e1ea;
 </body></html>`)
 })
 
+app.get(['/tutorial', '/docs/TUTORIAL.md'], (_req, res) => {
+  const fs = require('node:fs')
+  const path = require('node:path')
+  const file = path.join(__dirname, '..', 'docs', 'TUTORIAL.md')
+  try {
+    const markdown = fs.readFileSync(file, 'utf8')
+    if (_req.path.endsWith('.md')) return res.type('text/markdown').send(markdown)
+    const html = markdown
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/^### (.+)$/gm, '<h3>$1</h3>')
+      .replace(/^## (.+)$/gm, '<h2>$1</h2>')
+      .replace(/^# (.+)$/gm, '<h1>$1</h1>')
+      .replace(/```([\\s\\S]*?)```/g, '<pre>$1</pre>')
+      .replace(/\\*\\*(.+?)\\*\\*/g, '<strong>$1</strong>')
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\\n\\n/g, '</p><p>').replace(/\\n/g, '<br>')
+    return res.type('html').send(`<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tutorial Imob Smart</title><style>body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;line-height:1.6;color:#16212e}h1{color:#0e6e5c}h2{border-bottom:1px solid #d9e1ea;padding-bottom:.3rem;margin-top:2rem}pre{background:#eef5f3;padding:1rem;border-radius:8px;overflow:auto}code{background:#e3f2ee;padding:.1rem .3rem;border-radius:4px}</style></head><body><p>${html}</p></body></html>`)
+  } catch { return res.status(404).send('Tutorial não encontrado.') }
+})
+
 app.get('/app', (_req, res) => {
   res.type('html').send(`<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
