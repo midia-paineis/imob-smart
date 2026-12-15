@@ -344,8 +344,7 @@ app.post('/auth/signup', async (req, res) => {
       return res.status(409).json({ error: 'Usuário já existe neste tenant' })
     }
 
-    const salt = crypto.randomBytes(16).toString('hex')
-    const hash = await hashPassword(password, salt)
+    const hash = await hashPassword(password)
     await pool.query(
       `INSERT INTO users (tenant_id, email, password_hash, role) VALUES ($1, $2, $3, $4)`,
       [tenant_id, email, hash, role]
