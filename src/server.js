@@ -1,0 +1,842 @@
+const express = require('express')
+const crypto = require('node:crypto')
+const { Pool } = require('pg')
+const { hasPermission, hashPassword, verifyPassword, createToken, verifyToken } = require('./auth')
+const { parseSearchNote, matchProperty } = require('./search')
+const { LeadRouter } = require('./routing')
+const { TimelineAggregator } = require('./timeline')
+const { buildFacts, generateCaption, validateCaption, renderLanding } = require('./creative')
+const { buildUtm, sendGa4Event } = require('./analytics')
+const {
+  buildWaMeLink, defaultChannelSettings, validateChannelSettings, costZone,
+} = require('./social')
+
+// Configuração segura — ler de env; nunca commitar .env
+const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/imob_smart'
+const JWT_SECRET = process.env.JWT_SECRET || 'change-this-immediately-in-production'
+const PORT = process.env.PORT || 3000
+
+const pool = new Pool({ connectionString: DATABASE_URL, max: 20 })
+
+async function initDB() {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+
+    // 001: tenants
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS tenants (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        slug VARCHAR(100) NOT NULL UNIQUE,
+        name VARCHAR(255) NOT NULL,
+        plan VARCHAR(50) NOT NULL DEFAULT 'free',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+
+    // 002: users dentro de tenant
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        email VARCHAR(255) NOT NULL,
+        password_hash TEXT NOT NULL,
+        role VARCHAR(50) NOT NULL DEFAULT 'viewer',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+
+    // índice único de e-mail por tenant
+    await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS users_email_tenant_idx ON users(tenant_id, lower(email))`)
+
+    // propriedades por tenant
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS properties (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        ref VARCHAR(64) NOT NULL,
+        area VARCHAR(200) NOT NULL,
+        price INTEGER NOT NULL,
+        type VARCHAR(50) NOT NULL DEFAULT 'Apartamento',
+        status VARCHAR(50) NOT NULL DEFAULT 'disponivel',
+        city VARCHAR(100) NOT NULL,
+        uf CHAR(2) NOT NULL DEFAULT 'SP',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+
+    // leads por tenant
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS leads (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        name VARCHAR(200) NOT NULL,
+        phone VARCHAR(20) NOT NULL,
+        email VARCHAR(255),
+        source VARCHAR(50) NOT NULL DEFAULT 'portal',
+        consent BOOLEAN NOT NULL DEFAULT FALSE,
+        status VARCHAR(50) NOT NULL DEFAULT 'novo',
+        city VARCHAR(100),
+        uf CHAR(2),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+
+    // campanhas por tenant
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS campaigns (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        name VARCHAR(200) NOT NULL,
+        kind VARCHAR(50) NOT NULL DEFAULT 'venda',
+        status VARCHAR(50) NOT NULL DEFAULT 'draft',
+        goal VARCHAR(50) NOT NULL DEFAULT 'lead',
+        total INTEGER NOT NULL DEFAULT 0,
+        approved INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+
+    // buscas salvas por usuário/tenant
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS saved_searches (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        name VARCHAR(200) NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        filters JSONB NOT NULL DEFAULT '{}',
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        last_checked TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_saved_searches_tenant_active ON saved_searches(tenant_id, active)`)
+
+    // eventos da timeline omnichannel
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS timeline_events (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        lead_id UUID REFERENCES leads(id) ON DELETE SET NULL,
+        source VARCHAR(50) NOT NULL,
+        kind VARCHAR(50) NOT NULL,
+        content TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_timeline_tenant_created ON timeline_events(tenant_id, created_at DESC)`)
+
+    // Sprint 3 — versões aprovadas do imóvel (fatos canônicos)
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS property_versions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        property_id UUID NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL DEFAULT 1,
+        facts JSONB NOT NULL DEFAULT '{}',
+        conference_date DATE,
+        approved_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        approved_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (property_id, version)
+      )
+    `)
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_property_versions_property ON property_versions(property_id, version DESC)`)
+
+    // Sprint 3 — biblioteca de mídia com autorização
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS property_media (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        property_id UUID NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+        url TEXT NOT NULL,
+        authorized BOOLEAN NOT NULL DEFAULT FALSE,
+        authorized_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_property_media_property ON property_media(property_id)`)
+
+    // Sprint 3 — itens de campanha com aprovação e UTM
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS campaign_items (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        campaign_id UUID NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+        property_id UUID NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+        facts_version TEXT,
+        caption TEXT NOT NULL DEFAULT '',
+        caption_version TEXT,
+        facts_used JSONB NOT NULL DEFAULT '[]',
+        utm JSONB NOT NULL DEFAULT '{}',
+        approval_status VARCHAR(30) NOT NULL DEFAULT 'pending',
+        approved_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        approved_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_campaign_items_campaign ON campaign_items(campaign_id)`)
+
+    // Sprint 3 — auditoria de conteúdo
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS content_audit (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        campaign_item_id UUID REFERENCES campaign_items(id) ON DELETE CASCADE,
+        action VARCHAR(60) NOT NULL,
+        detail JSONB NOT NULL DEFAULT '{}',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+
+    // Sprint 4 — configurações por canal, desligadas por padrão
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS channel_settings (
+        tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        channel VARCHAR(30) NOT NULL,
+        mode VARCHAR(20) NOT NULL DEFAULT 'off',
+        daily_limit INTEGER NOT NULL DEFAULT 3,
+        approval_required BOOLEAN NOT NULL DEFAULT TRUE,
+        window_start CHAR(5) NOT NULL DEFAULT '08:00',
+        window_end CHAR(5) NOT NULL DEFAULT '20:00',
+        paid_templates_ack BOOLEAN NOT NULL DEFAULT FALSE,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (tenant_id, channel)
+      )
+    `)
+    for (const channel of ['instagram', 'facebook', 'whatsapp']) {
+      const settings = defaultChannelSettings(channel)
+      await client.query(`INSERT INTO channel_settings (tenant_id, channel, mode, daily_limit, approval_required, window_start, window_end, paid_templates_ack) SELECT id, $1, $2, $3, $4, $5, $6, $7 FROM tenants ON CONFLICT DO NOTHING`, [channel, settings.mode, settings.dailyLimit, settings.approvalRequired, settings.windowStart, settings.windowEnd, settings.paidTemplatesAck])
+    }
+
+    // Sprint 4 — ações manuais (clique no link, envio, resposta)
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS manual_actions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        lead_id UUID REFERENCES leads(id) ON DELETE SET NULL,
+        campaign_item_id UUID REFERENCES campaign_items(id) ON DELETE SET NULL,
+        channel VARCHAR(30) NOT NULL,
+        action VARCHAR(30) NOT NULL,
+        link_clicked_at TIMESTAMPTZ,
+        sent_at TIMESTAMPTZ,
+        responded_at TIMESTAMPTZ,
+        note TEXT NOT NULL DEFAULT '',
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_manual_actions_tenant_month ON manual_actions(tenant_id, created_at DESC)`)
+
+    // auditoria simples
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS audit_events (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        action VARCHAR(100) NOT NULL,
+        target_type VARCHAR(50),
+        target_id UUID,
+        details JSONB DEFAULT '{}',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+
+    // índice para queries por tenant + created_at
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_audit_tenant_created ON audit_events(tenant_id, created_at DESC)`)
+
+    // seed do tenant admin (apenas se não existir)
+    const t = await client.query(`SELECT id FROM tenants WHERE slug = 'piloto'`)
+    if (t.rows.length === 0) {
+      await client.query(`INSERT INTO tenants (slug, name, plan) VALUES ('piloto', 'Piloto Imob Smart', 'free')`)
+      console.log('✓ Tenant "piloto" criado')
+    } else {
+      console.log('✓ Tenant "piloto" já existe')
+    }
+
+    await client.query('COMMIT')
+    console.log('✅ Banco de dados inicializado (migração 001+002)')
+  } catch (err) {
+    await client.query('ROLLBACK')
+    console.error('❌ Erro ao inicializar o banco:', err.message)
+    process.exit(1)
+  } finally {
+    client.release()
+  }
+}
+
+// Express + health + auth + rotas mínimas
+const app = express()
+app.use(express.json())
+app.use(express.urlencoded({ extended: true }))
+
+/* ── Health Checks ── */
+app.get('/health', async (req, res) => {
+  try {
+    await pool.query('SELECT 1')
+    res.json({ status: 'ok', db: 'connected' })
+  } catch (e) {
+    res.status(503).json({ status: 'error', db: 'disconnected', detail: e.message })
+  }
+})
+
+app.get('/ready', async (req, res) => {
+  try {
+    // verifica migrations e tabelas mínimas
+    const t = await pool.query(`SELECT count(*) AS cnt FROM tenants`)
+    const ready = t.rows[0].cnt > 0
+    res.json({ ready, tenantCount: t.rows[0].cnt })
+  } catch (e) {
+    res.status(503).json({ ready: false, detail: e.message })
+  }
+})
+
+/* ── Autenticação JWT ── */
+function authenticateToken(req, res, next) {
+  const auth = req.headers['authorization']
+  if (!auth || !auth.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Token ausente' })
+  }
+  const token = auth.split(' ')[1]
+  const payload = verifyToken(token, JWT_SECRET)
+  if (!payload) {
+    return res.status(401).json({ error: 'Token inválido ou expirado' })
+  }
+  req.user = payload
+  next()
+}
+
+function authorize(permission) {
+  return (req, res, next) => {
+    if (!req.user) return res.status(401).json({ error: 'Não autenticado' })
+    if (!req.user.tenant_id) return res.status(403).json({ error: 'Sem tenant' })
+    if (!hasPermission(req.user.role, permission)) {
+      return res.status(403).json({ error: 'Sem permissão', required: permission, role: req.user.role })
+    }
+    next()
+  }
+}
+
+/* ── Rotas Públicas (por tenant) ── */
+app.post('/auth/signup', async (req, res) => {
+  const { email, password, role = 'viewer' } = req.body
+  if (!email || !password) {
+    return res.status(400).json({ error: 'Email e senha são obrigatórios' })
+  }
+  try {
+    // verificar se tenant existe
+    const t = await pool.query(`SELECT id FROM tenants WHERE slug = 'piloto'`)
+    if (t.rows.length === 0) {
+      return res.status(400).json({ error: 'Tenant não configurado' })
+    }
+    const tenant_id = t.rows[0].id
+
+    // checar se já existe
+    const exists = await pool.query(`SELECT id FROM users WHERE tenant_id = $1 AND lower(email) = lower($2)`, [tenant_id, email])
+    if (exists.rows.length > 0) {
+      return res.status(409).json({ error: 'Usuário já existe neste tenant' })
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex')
+    const hash = await hashPassword(password, salt)
+    await pool.query(
+      `INSERT INTO users (tenant_id, email, password_hash, role) VALUES ($1, $2, $3, $4)`,
+      [tenant_id, email, hash, role]
+    )
+
+        // emitir token JWT com tenant_id
+    const token = createToken({ tenant_id, role, email }, JWT_SECRET, 3600)
+    res.json({ token, user: { email, role } })
+  } catch (e) {
+    res.status(500).json({ error: 'Erro interno', detail: e.message })
+  }
+})
+
+app.post('/auth/login', async (req, res) => {
+  const { email, password } = req.body
+  if (!email || !password) {
+    return res.status(400).json({ error: 'Email e senha são obrigatórios' })
+  }
+  try {
+    // buscar usuário por e-mail (caso-insensitive) no tenant 'piloto'
+    const t = await pool.query(`SELECT id, tenant_id, email, password_hash, role FROM users WHERE tenant_id = (SELECT id FROM tenants WHERE slug = 'piloto') AND lower(email) = lower($1)`, [email])
+    if (t.rows.length === 0) {
+      return res.status(401).json({ error: 'Credenciais inválidas' })
+    }
+    const user = t.rows[0]
+    const valid = await verifyPassword(password, user.password_hash)
+    if (!valid) {
+      return res.status(401).json({ error: 'Credenciais inválidas' })
+    }
+    const token = createToken({ tenant_id: user.tenant_id, sub: user.id, role: user.role, email: user.email }, JWT_SECRET, 3600)
+    res.json({ token, user: { id: user.id, email: user.email, role: user.role } })
+  } catch (e) {
+    res.status(500).json({ error: 'Erro interno', detail: e.message })
+  }
+})
+
+/* ── Rotas CRUD — somente exemplos protegidos por permission ── */
+app.get('/properties', authenticateToken, authorize('property:read'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, ref, area, price, type, status, city, uf FROM properties WHERE tenant_id = $1 ORDER BY created_at DESC`,
+      [req.user.tenant_id]
+    )
+    res.json(rows)
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+app.post('/properties', authenticateToken, authorize('property:write'), async (req, res) => {
+  const { ref, area, price, type = 'Apartamento', status = 'disponivel', city, uf = 'SP' } = req.body
+  if (!ref || !area || price == null) {
+    return res.status(400).json({ error: 'Campos obrigatórios: ref, area, price' })
+  }
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO properties (tenant_id, ref, area, price, type, status, city, uf) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, ref, area, price, type, status, city, uf`,
+      [req.user.tenant_id, ref, area, price, type, status, city, uf]
+    )
+    // audit
+    await pool.query(
+      `INSERT INTO audit_events (tenant_id, user_id, action, target_type, target_id, details) VALUES ($1, $2, $3, $4, $5, $6)`,
+      [req.user.tenant_id, req.user.id, 'property:create', 'property', rows[0].id, JSON.stringify(req.body)]
+    )
+    res.status(201).json(rows[0])
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+app.get('/leads', authenticateToken, authorize('lead:read'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, name, phone, email, source, consent, status, city, uf, created_at FROM leads WHERE tenant_id = $1 ORDER BY created_at DESC`,
+      [req.user.tenant_id]
+    )
+    res.json(rows)
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+app.post('/leads', authenticateToken, authorize('lead:write'), async (req, res) => {
+  const { name, phone, email, source = 'portal', consent = false, status = 'novo', city, uf } = req.body
+  if (!name || !phone) {
+    return res.status(400).json({ error: 'Campos obrigatórios: name, phone' })
+  }
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO leads (tenant_id, name, phone, email, source, consent, status, city, uf, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW()) RETURNING id, name, phone, email, source, consent, status, city, uf, created_at`,
+      [req.user.tenant_id, name, phone, email || null, source, consent, status || 'novo', city || null, uf || null]
+    )
+    res.status(201).json(rows[0])
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+/* ── Sprint 2: busca textual com matching explicável ── */
+app.get('/search', authenticateToken, authorize('property:read'), async (req, res) => {
+  const note = String(req.query.note || req.query.q || '')
+  if (!note.trim()) return res.status(400).json({ error: 'Informe o texto da busca: ?note=apartamento no Centro até R$ 500.000' })
+  try {
+    const criteria = parseSearchNote(note)
+    const { rows } = await pool.query(
+      `SELECT id, ref, area, price, type, status, city, uf, created_at FROM properties WHERE tenant_id = $1 AND status = 'disponivel'`,
+      [req.user.tenant_id]
+    )
+    const results = rows
+      .map(p => {
+        const m = matchProperty(p, criteria)
+        return { ...p, score: m.score, matched: m.matched, whyNot: m.whyNot }
+      })
+      .sort((a, b) => b.score - a.score)
+    res.json({ criteria, results })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+/* ── Sprint 2: buscas salvas ── */
+app.get('/saved-searches', authenticateToken, authorize('lead:read'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, name, note, filters, active, last_checked, created_at FROM saved_searches WHERE tenant_id = $1 ORDER BY created_at DESC`,
+      [req.user.tenant_id]
+    )
+    res.json(rows)
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+app.post('/saved-searches', authenticateToken, authorize('lead:write'), async (req, res) => {
+  const { name, note = '', filters = {} } = req.body
+  if (!name || typeof name !== 'string') return res.status(400).json({ error: 'Campo obrigatório: name' })
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO saved_searches (tenant_id, user_id, name, note, filters) VALUES ($1, $2, $3, $4, $5) RETURNING id, name, note, filters, active, created_at`,
+      [req.user.tenant_id, req.user.sub || req.user.id || null, name, note, JSON.stringify(filters)]
+    )
+    res.status(201).json(rows[0])
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+app.post('/saved-searches/:id/toggle', authenticateToken, authorize('lead:write'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `UPDATE saved_searches SET active = NOT active, updated_at = NOW() WHERE id = $1 AND tenant_id = $2 RETURNING id, name, active`,
+      [req.params.id, req.user.tenant_id]
+    )
+    if (rows.length === 0) return res.status(404).json({ error: 'Busca salva não encontrada neste tenant' })
+    res.json(rows[0])
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+app.delete('/saved-searches/:id', authenticateToken, authorize('lead:write'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `DELETE FROM saved_searches WHERE id = $1 AND tenant_id = $2 RETURNING id`,
+      [req.params.id, req.user.tenant_id]
+    )
+    if (rows.length === 0) return res.status(404).json({ error: 'Busca salva não encontrada neste tenant' })
+    res.json({ deleted: rows[0].id })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+/* ── Sprint 2: execução de busca salva (matching agora) ── */
+app.post('/saved-searches/:id/run', authenticateToken, authorize('property:read'), async (req, res) => {
+  try {
+    const s = await pool.query(`SELECT id, note, filters, name FROM saved_searches WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (s.rows.length === 0) return res.status(404).json({ error: 'Busca salva não encontrada neste tenant' })
+    const saved = s.rows[0]
+    const note = saved.note || saved.filters?.note || ''
+    const criteria = parseSearchNote(note)
+    // filtros estruturados sobrescrevem o parser quando presentes
+    for (const k of ['areas', 'types', 'max_price', 'max_condo', 'min_beds', 'elevator', 'garage']) {
+      if (saved.filters?.[k] !== undefined && saved.filters?.[k] !== null) criteria[k] = saved.filters[k]
+    }
+    const { rows } = await pool.query(
+      `SELECT id, ref, area, price, type, status, city, uf FROM properties WHERE tenant_id = $1 AND status = 'disponivel'`,
+      [req.user.tenant_id]
+    )
+    const results = rows.map(p => ({ ...p, ...matchProperty(p, criteria) })).sort((a, b) => b.score - a.score)
+    await pool.query(`UPDATE saved_searches SET last_checked = NOW() WHERE id = $1`, [saved.id])
+    res.json({ saved: { id: saved.id, name: saved.name }, criteria, results })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+/* ── Sprint 2: atribuição de leads com round-robin ── */
+app.post('/leads/:id/assign', authenticateToken, authorize('lead:assign'), async (req, res) => {
+  try {
+    const lead = await pool.query(`SELECT id, name, city, status FROM leads WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (lead.rows.length === 0) return res.status(404).json({ error: 'Lead não encontrado neste tenant' })
+    // agentes do tenant: usuários com role agent/manager
+    const agents = await pool.query(
+      `SELECT id, email FROM users WHERE tenant_id = $1 AND role IN ('agent','manager')`,
+      [req.user.tenant_id]
+    )
+    if (agents.rows.length === 0) return res.status(400).json({ error: 'Nenhum agente cadastrado neste tenant' })
+    const router = new LeadRouter({
+      city: lead.rows[0].city || '',
+      agents: agents.rows.map(a => ({ id: a.id, name: a.email })),
+      rules: { round_robin: true, sla_minutes: 30 },
+    })
+    const chosen = router.getNext()
+    await pool.query(`UPDATE leads SET status = 'atribuido', updated_at = NOW() WHERE id = $1`, [lead.rows[0].id])
+    await pool.query(
+      `INSERT INTO audit_events (tenant_id, user_id, action, target_type, target_id, details) VALUES ($1, $2, $3, 'lead', $4, $5)`,
+      [req.user.tenant_id, req.user.sub || req.user.id || null, 'lead:assign', lead.rows[0].id, JSON.stringify({ agent: chosen.id, rule: 'round_robin' })]
+    )
+    res.json({ leadId: lead.rows[0].id, assignedTo: chosen.id, agent: chosen.name, rule: 'round_robin' })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+/* ── Sprint 2: timeline omnichannel ── */
+app.get('/timeline', authenticateToken, authorize('lead:read'), async (req, res) => {
+  try {
+    const tenantId = req.user.tenant_id
+    const agg = new TimelineAggregator()
+    const leads = await pool.query(`SELECT id, name, phone, source, status, city, uf, created_at FROM leads WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 100`, [tenantId])
+    for (const l of leads.rows) {
+      if (l.source === 'WhatsApp') agg.addWhatsAppLead({ id: l.id, created_at: l.created_at, body: l.status, phone: l.phone })
+      else agg.addFormLead({ id: l.id, created_at: l.created_at, name: l.name, phone: l.phone, note: l.status, city: l.city, uf: l.uf })
+    }
+    const audits = await pool.query(`SELECT id, action, target_type, target_id, details, created_at FROM audit_events WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 100`, [tenantId])
+    for (const a of audits.rows) {
+      if (a.target_type === 'property') agg.addVisit({ id: a.id, created_at: a.created_at, ref: a.target_id, status: a.action })
+      else agg.addDeal({ id: a.id, created_at: a.created_at, ref: a.target_id, status: a.action })
+    }
+    const kind = req.query.kind
+    const source = req.query.source
+    let events = agg.getSorted()
+    if (kind) events = events.filter(e => e.kind === kind)
+    if (source) events = events.filter(e => e.source === source)
+    res.json({ events, stats: { bySource: agg.getStats(), byKind: agg.getKindStats() } })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+/* ── Sprint 3: versões aprovadas e mídia autorizada ── */
+app.post('/properties/:id/versions', authenticateToken, authorize('property:write'), async (req, res) => {
+  const { facts = {}, conference_date = null, approve = false } = req.body
+  if (!facts || typeof facts !== 'object' || Array.isArray(facts)) return res.status(400).json({ error: 'facts precisa ser um objeto.' })
+  try {
+    const property = await pool.query(`SELECT * FROM properties WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (property.rows.length === 0) return res.status(404).json({ error: 'Imóvel não encontrado neste tenant.' })
+    const last = await pool.query(`SELECT COALESCE(MAX(version), 0) AS version FROM property_versions WHERE property_id = $1`, [req.params.id])
+    const version = Number(last.rows[0].version) + 1
+    const result = await pool.query(
+      `INSERT INTO property_versions (tenant_id, property_id, version, facts, conference_date, approved_by, approved_at) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, property_id, version, facts, conference_date, approved_at`,
+      [req.user.tenant_id, req.params.id, version, JSON.stringify(facts), conference_date || null, approve ? (req.user.sub || null) : null, approve ? new Date() : null]
+    )
+    res.status(201).json(result.rows[0])
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/properties/:id/media', authenticateToken, authorize('property:write'), async (req, res) => {
+  const { url, authorized = false } = req.body
+  if (!url || typeof url !== 'string' || url.length > 2000) return res.status(400).json({ error: 'URL de mídia obrigatória (até 2.000 caracteres).' })
+  try {
+    const owner = await pool.query(`SELECT id FROM properties WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (owner.rows.length === 0) return res.status(404).json({ error: 'Imóvel não encontrado neste tenant.' })
+    const result = await pool.query(
+      `INSERT INTO property_media (tenant_id, property_id, url, authorized, authorized_at) VALUES ($1, $2, $3, $4, $5) RETURNING id, property_id, url, authorized, authorized_at`,
+      [req.user.tenant_id, req.params.id, url, Boolean(authorized), authorized ? new Date() : null]
+    )
+    res.status(201).json(result.rows[0])
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/properties/:id/media/:mediaId/authorize', authenticateToken, authorize('property:write'), async (req, res) => {
+  try {
+    const result = await pool.query(
+      `UPDATE property_media SET authorized = TRUE, authorized_at = NOW() WHERE id = $1 AND property_id = $2 AND tenant_id = $3 RETURNING id, url, authorized, authorized_at`,
+      [req.params.mediaId, req.params.id, req.user.tenant_id]
+    )
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Mídia não encontrada neste tenant.' })
+    res.json(result.rows[0])
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+/* ── Sprint 3: geração e aprovação de criativos ── */
+app.post('/campaign-items/generate', authenticateToken, authorize('campaign:write'), async (req, res) => {
+  const { campaign_id, property_id } = req.body
+  if (!campaign_id || !property_id) return res.status(400).json({ error: 'campaign_id e property_id são obrigatórios.' })
+  try {
+    const [campaign, property, versionResult, mediaResult] = await Promise.all([
+      pool.query(`SELECT id FROM campaigns WHERE id = $1 AND tenant_id = $2`, [campaign_id, req.user.tenant_id]),
+      pool.query(`SELECT * FROM properties WHERE id = $1 AND tenant_id = $2`, [property_id, req.user.tenant_id]),
+      pool.query(`SELECT * FROM property_versions WHERE property_id = $1 AND tenant_id = $2 AND approved_at IS NOT NULL ORDER BY version DESC LIMIT 1`, [property_id, req.user.tenant_id]),
+      pool.query(`SELECT url, authorized FROM property_media WHERE property_id = $1 AND tenant_id = $2`, [property_id, req.user.tenant_id]),
+    ])
+    if (campaign.rows.length === 0) return res.status(404).json({ error: 'Campanha não encontrada neste tenant.' })
+    if (property.rows.length === 0) return res.status(404).json({ error: 'Imóvel não encontrado neste tenant.' })
+    if (versionResult.rows.length === 0) return res.status(409).json({ error: 'Crie e aprove uma versão factual antes de gerar conteúdo.' })
+    const v = versionResult.rows[0]
+    const { facts, factsVersion } = buildFacts(property.rows[0], v, mediaResult.rows)
+    const generated = generateCaption({ facts })
+    const validation = validateCaption(generated.caption, facts)
+    if (!validation.ok) return res.status(422).json({ error: 'Criativo reprovado na validação factual.', problems: validation.problems })
+    const result = await pool.query(
+      `INSERT INTO campaign_items (tenant_id, campaign_id, property_id, facts_version, caption, caption_version, facts_used, approval_status) VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending') RETURNING id, campaign_id, property_id, facts_version, caption, caption_version, facts_used, approval_status, created_at`,
+      [req.user.tenant_id, campaign_id, property_id, factsVersion, generated.caption, generated.captionVersion, JSON.stringify(generated.factsUsed)]
+    )
+    await pool.query(`INSERT INTO content_audit (tenant_id, campaign_item_id, action, detail) VALUES ($1, $2, 'generated', $3)`, [req.user.tenant_id, result.rows[0].id, JSON.stringify({ factsVersion, validation })])
+    res.status(201).json({ item: result.rows[0], facts, validation })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/campaign-items/:id/approve', authenticateToken, authorize('campaign:approve'), async (req, res) => {
+  try {
+    const item = await pool.query(`SELECT * FROM campaign_items WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (item.rows.length === 0) return res.status(404).json({ error: 'Item de campanha não encontrado neste tenant.' })
+    const result = await pool.query(
+      `UPDATE campaign_items SET approval_status = 'approved', approved_by = $1, approved_at = NOW() WHERE id = $2 AND tenant_id = $3 RETURNING id, approval_status, approved_by, approved_at`,
+      [req.user.sub || null, req.params.id, req.user.tenant_id]
+    )
+    await pool.query(`INSERT INTO content_audit (tenant_id, campaign_item_id, action, detail) VALUES ($1, $2, 'approved', $3)`, [req.user.tenant_id, req.params.id, JSON.stringify({ user: req.user.sub || null })])
+    res.json(result.rows[0])
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/campaign-items/:id/utm', authenticateToken, authorize('campaign:write'), async (req, res) => {
+  const { url, source, medium, campaign, content, term } = req.body
+  try {
+    const item = await pool.query(`SELECT id FROM campaign_items WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (item.rows.length === 0) return res.status(404).json({ error: 'Item não encontrado neste tenant.' })
+    const utm = buildUtm({ url, source, medium, campaign, content, term })
+    await pool.query(`UPDATE campaign_items SET utm = $1 WHERE id = $2 AND tenant_id = $3`, [JSON.stringify(utm), req.params.id, req.user.tenant_id])
+    res.json(utm)
+  } catch (e) { res.status(400).json({ error: e.message }) }
+})
+
+/* ── Sprint 3: landing pública e feeds autorizados ── */
+async function approvedCatalog(tenantId) {
+  const { rows } = await pool.query(`
+    SELECT p.*, v.version, v.facts, v.conference_date, v.approved_at
+    FROM properties p
+    JOIN LATERAL (
+      SELECT * FROM property_versions pv
+      WHERE pv.property_id = p.id AND pv.tenant_id = p.tenant_id AND pv.approved_at IS NOT NULL
+      ORDER BY pv.version DESC LIMIT 1
+    ) v ON TRUE
+    WHERE p.tenant_id = $1 AND p.status = 'disponivel'`, [tenantId])
+  return Promise.all(rows.map(async row => {
+    const media = await pool.query(`SELECT url, authorized FROM property_media WHERE property_id = $1 AND tenant_id = $2`, [row.id, tenantId])
+    return buildFacts(row, row, media.rows)
+  }))
+}
+
+app.get('/public/catalog.json', async (req, res) => {
+  const tenant = String(req.query.tenant || 'piloto')
+  try {
+    const t = await pool.query(`SELECT id, name FROM tenants WHERE slug = $1`, [tenant])
+    if (t.rows.length === 0) return res.status(404).json({ error: 'Catálogo não encontrado.' })
+    const catalog = await approvedCatalog(t.rows[0].id)
+    res.set('Cache-Control', 'public, max-age=60')
+    res.json({ tenant: tenant, generatedAt: new Date().toISOString(), items: catalog })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.get('/public/properties/:id.html', async (req, res) => {
+  const tenant = String(req.query.tenant || 'piloto')
+  try {
+    const t = await pool.query(`SELECT id, name FROM tenants WHERE slug = $1`, [tenant])
+    if (t.rows.length === 0) return res.status(404).send('Catálogo não encontrado.')
+    const p = await pool.query(`SELECT * FROM properties WHERE id = $1 AND tenant_id = $2 AND status = 'disponivel'`, [req.params.id, t.rows[0].id])
+    const v = await pool.query(`SELECT * FROM property_versions WHERE property_id = $1 AND tenant_id = $2 AND approved_at IS NOT NULL ORDER BY version DESC LIMIT 1`, [req.params.id, t.rows[0].id])
+    if (p.rows.length === 0 || v.rows.length === 0) return res.status(404).send('Imóvel não disponível.')
+    const media = await pool.query(`SELECT url, authorized FROM property_media WHERE property_id = $1 AND tenant_id = $2`, [req.params.id, t.rows[0].id])
+    const built = buildFacts(p.rows[0], v.rows[0], media.rows)
+    const generated = generateCaption(built)
+    res.type('html').send(renderLanding({ tenantName: t.rows[0].name, ...built, caption: generated.caption }))
+  } catch { res.status(500).send('Não foi possível gerar a página.') }
+})
+
+/* ── Sprint 3: analytics GA4 (dry-run por padrão) ── */
+app.post('/analytics/ga4', authenticateToken, authorize('campaign:read'), async (req, res) => {
+  try {
+    const result = await sendGa4Event(req.body, {})
+    res.json(result)
+  } catch (e) { res.status(400).json({ error: e.message }) }
+})
+
+/* ── Sprint 4: configurações de canais ── */
+app.get('/channel-settings', authenticateToken, authorize('campaign:read'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(`SELECT channel, mode, daily_limit AS "dailyLimit", approval_required AS "approvalRequired", window_start AS "windowStart", window_end AS "windowEnd", paid_templates_ack AS "paidTemplatesAck", updated_at FROM channel_settings WHERE tenant_id = $1 ORDER BY channel`, [req.user.tenant_id])
+    res.json({ channels: rows })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.patch('/channel-settings/:channel', authenticateToken, authorize('campaign:write'), async (req, res) => {
+  const channel = String(req.params.channel)
+  const patch = req.body || {}
+  const validationError = validateChannelSettings(channel, patch)
+  if (validationError) return res.status(400).json({ error: validationError })
+  try {
+    const current = await pool.query(`SELECT * FROM channel_settings WHERE tenant_id = $1 AND channel = $2`, [req.user.tenant_id, channel])
+    const base = current.rows[0] || defaultChannelSettings(channel)
+    const next = { ...base, ...patch }
+    await pool.query(`
+      INSERT INTO channel_settings (tenant_id, channel, mode, daily_limit, approval_required, window_start, window_end, paid_templates_ack, updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+      ON CONFLICT (tenant_id, channel) DO UPDATE SET mode = EXCLUDED.mode, daily_limit = EXCLUDED.daily_limit, approval_required = EXCLUDED.approval_required, window_start = EXCLUDED.window_start, window_end = EXCLUDED.window_end, paid_templates_ack = EXCLUDED.paid_templates_ack, updated_at = NOW()
+    `, [req.user.tenant_id, channel, next.mode, next.dailyLimit || next.daily_limit, next.approvalRequired ?? next.approval_required, next.windowStart || next.window_start, next.windowEnd || next.window_end, next.paidTemplatesAck ?? next.paid_templates_ack])
+    res.json({ channel, mode: next.mode, dailyLimit: next.dailyLimit || next.daily_limit, approvalRequired: next.approvalRequired ?? next.approval_required, windowStart: next.windowStart || next.window_start, windowEnd: next.windowEnd || next.window_end, paidTemplatesAck: next.paidTemplatesAck ?? next.paid_templates_ack })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+/* ── Sprint 4: link wa.me e registro manual ── */
+app.post('/leads/:id/manual-contact-link', authenticateToken, authorize('lead:write'), async (req, res) => {
+  const { campaign_item_id, text } = req.body || {}
+  try {
+    const settingsResult = await pool.query(`SELECT * FROM channel_settings WHERE tenant_id = $1 AND channel = 'whatsapp'`, [req.user.tenant_id])
+    const settings = settingsResult.rows[0] || defaultChannelSettings('whatsapp')
+    if (!['manual', 'draft'].includes(settings.mode)) return res.status(409).json({ error: 'Ative o modo Manual assistido ou Rascunho em Ajustes → Canais.' })
+    const lead = await pool.query(`SELECT id, phone, consent, name FROM leads WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (lead.rows.length === 0) return res.status(404).json({ error: 'Lead não encontrado neste tenant.' })
+    if (!lead.rows[0].consent) return res.status(403).json({ error: 'Link bloqueado: o lead não tem consentimento registrado.' })
+    const actionText = String(text || `Olá, ${lead.rows[0].name}. Podemos continuar seu atendimento?`)
+    const link = buildWaMeLink({ phone: lead.rows[0].phone, text: actionText })
+    const inserted = await pool.query(`INSERT INTO manual_actions (tenant_id, lead_id, campaign_item_id, channel, action, created_by) VALUES ($1, $2, $3, 'whatsapp', 'link_gerado', $4) RETURNING id, created_at`, [req.user.tenant_id, lead.rows[0].id, campaign_item_id || null, req.user.sub || null])
+    res.json({ actionId: inserted.rows[0].id, link, mode: settings.mode, message: 'Revise a mensagem antes de enviar. O app não confirma se o WhatsApp enviou.' })
+  } catch (e) { res.status(400).json({ error: e.message }) }
+})
+
+app.post('/manual-actions/:id/clicked', authenticateToken, authorize('lead:write'), async (req, res) => {
+  try {
+    const result = await pool.query(`UPDATE manual_actions SET action = 'link_clicado', link_clicked_at = COALESCE(link_clicked_at, NOW()) WHERE id = $1 AND tenant_id = $2 RETURNING id, action, link_clicked_at`, [req.params.id, req.user.tenant_id])
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Ação não encontrada neste tenant.' })
+    res.json(result.rows[0])
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/manual-actions/:id/sent', authenticateToken, authorize('lead:write'), async (req, res) => {
+  try {
+    const result = await pool.query(`UPDATE manual_actions SET action = 'enviado_manual', sent_at = COALESCE(sent_at, NOW()), note = COALESCE($3, note) WHERE id = $1 AND tenant_id = $2 RETURNING id, action, sent_at, note`, [req.params.id, req.user.tenant_id, req.body?.note || null])
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Ação não encontrada neste tenant.' })
+    res.json({ ...result.rows[0], message: 'Registrado como enviado manualmente; o app não verificou o envio.' })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/manual-actions/:id/responded', authenticateToken, authorize('lead:write'), async (req, res) => {
+  try {
+    const result = await pool.query(`UPDATE manual_actions SET action = 'respondeu', responded_at = COALESCE(responded_at, NOW()), note = COALESCE($3, note) WHERE id = $1 AND tenant_id = $2 RETURNING id, action, responded_at, note`, [req.params.id, req.user.tenant_id, req.body?.note || null])
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Ação não encontrada neste tenant.' })
+    res.json(result.rows[0])
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+/* Link para compartilhar criativo aprovado manualmente (sem API social). */
+app.get('/campaign-items/:id/manual-share', authenticateToken, authorize('campaign:read'), async (req, res) => {
+  try {
+    const result = await pool.query(`SELECT id, caption, approval_status, utm, facts_version FROM campaign_items WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Criativo não encontrado neste tenant.' })
+    if (result.rows[0].approval_status !== 'approved') return res.status(409).json({ error: 'Aprove o criativo antes de compartilhar.' })
+    res.json({ mode: 'manual', caption: result.rows[0].caption, utm: result.rows[0].utm, factsVersion: result.rows[0].facts_version, message: 'Copie e publique manualmente. Nenhuma API social foi chamada.' })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+/* Uso mensal e zona de custo. */
+app.get('/usage', authenticateToken, authorize('campaign:read'), async (req, res) => {
+  try {
+    const counts = await pool.query(`SELECT count(*) FILTER (WHERE action IN ('link_gerado','link_clicado','enviado_manual','respondeu'))::int AS manual_sends, count(*) FILTER (WHERE action = 'enviado_auto')::int AS auto_posts FROM manual_actions WHERE tenant_id = $1 AND created_at >= date_trunc('month', NOW())`, [req.user.tenant_id])
+    const approved = await pool.query(`SELECT count(*)::int AS approved FROM campaign_items WHERE tenant_id = $1 AND approval_status = 'approved' AND approved_at >= date_trunc('month', NOW())`, [req.user.tenant_id])
+    const usage = { manualSends: counts.rows[0].manual_sends, autoPosts: counts.rows[0].auto_posts, approvedItems: approved.rows[0].approved }
+    res.json({ month: new Date().toISOString().slice(0, 7), ...usage, ...costZone(usage), costWarning: usage.autoPosts > 0 ? 'Confira a tabela de preços e limites da plataforma antes de continuar.' : null })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+/* ── Sincronização de migração simples ── */
+// Node CLI: `node src/migrations-runner.js up`
+// Para este demo, basta rodar initDB uma vez.
+
+app.listen(PORT, async () => {
+  console.log(`🚀 Servidor rodando em http://localhost:${PORT}`)
+  await initDB()
+  console.log('✅ Migração e seed concluídas')
+})
+
+module.exports = { app, pool }

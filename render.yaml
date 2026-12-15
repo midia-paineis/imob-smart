@@ -1,0 +1,40 @@
+# Blueprint do Render — Imob Smart
+# O serviço lê DATABASE_URL do banco anexado e as demais variáveis do painel.
+databases:
+  - name: imob-smart-db
+    databaseName: imob_smart
+    user: imob_smart
+    plan: free
+
+services:
+  - type: web
+    name: imob-smart-api
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: imob-smart-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PORT
+        value: 10000
+      # Chave do serviço analisboa-smart-automation — valor informado no painel do Render
+      # (sync: false = nunca vai para o Git; o painel solicita no primeiro deploy)
+      - key: SMART_AUTOMATION_API_KEY
+        sync: false
+      - key: SMART_AUTOMATION_BASE_URL
+        sync: false
+      # Dry-run ativo por padrão: nenhuma chamada externa até o contrato ser confirmado
+      - key: SMART_AUTOMATION_DRY_RUN
+        value: "true"
+      - key: GA4_DRY_RUN
+        value: "true"
