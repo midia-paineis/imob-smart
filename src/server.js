@@ -1105,11 +1105,11 @@ app.get('/calendar.ics', async (req, res) => {
     for (const i of insp.rows) events.push({ dt: i.scheduled_at, uid: i.id, sum: `Vistoria ${i.kind} · ${i.ref}` })
     const leases = await pool.query(`SELECT l.*, p.ref FROM leases l JOIN properties p ON p.id = l.property_id WHERE l.tenant_id = $1`, [tenantId])
     for (const l of leases.rows) {
-      if (l.start_date) events.push({ dt: l.start_date + 'T09:00:00Z', uid: 'start-' + l.id, sum: `Início contrato · ${l.ref}` })
-      if (l.end_date) events.push({ dt: l.end_date + 'T09:00:00Z', uid: 'end-' + l.id, sum: `Fim contrato · ${l.ref}` })
+      if (l.start_date) events.push({ dt: (l.start_date instanceof Date ? l.start_date.toISOString().slice(0, 10) : l.start_date) + 'T09:00:00Z', uid: 'start-' + l.id, sum: `Início contrato · ${l.ref}` })
+      if (l.end_date) events.push({ dt: (l.end_date instanceof Date ? l.end_date.toISOString().slice(0, 10) : l.end_date) + 'T09:00:00Z', uid: 'end-' + l.id, sum: `Fim contrato · ${l.id}` })
     }
     const ch = await pool.query(`SELECT c.*, l.applicant_name FROM charges c JOIN leases l ON l.id = c.lease_id WHERE c.tenant_id = $1`, [tenantId])
-    for (const c of ch.rows) events.push({ dt: c.due_date + 'T12:00:00Z', uid: 'chg-' + c.id, sum: `Vencimento parcela · ${c.applicant_name}` })
+    for (const c of ch.rows) { const due = c.due_date instanceof Date ? c.due_date.toISOString().slice(0, 10) : c.due_date; events.push({ dt: due + 'T12:00:00Z', uid: 'chg-' + c.id, sum: `Vencimento parcela · ${c.applicant_name}` }) }
     const fmt = d => { const iso = (d instanceof Date ? d.toISOString() : new Date(d).toISOString()); return iso.replace(/[-:]/g, '').slice(0, 15) + 'Z' }
     const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//ImobSmart//PT-BR', 'CALSCALE:GREGORIAN',
       ...events.flatMap(e => ['BEGIN:VEVENT', `UID:${e.uid}@imobsmart`, `DTSTAMP:${fmt(new Date().toISOString())}`, `DTSTART:${fmt(e.dt)}`, `SUMMARY:${String(e.sum).replace(/[,;]/g, ' ')}`, 'END:VEVENT']),
