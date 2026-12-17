@@ -12,6 +12,7 @@ const {
 } = require('./social')
 const { registerRentalsRoutes } = require('./rentals')
 const { validateCoordinates, buildMapLink, normalizeAlertSettings, renderInsightsReport } = require('./advanced-search')
+const { buildLeadProfile, matchPropertiesForLead, matchLeadsForProperty, buildLeadPropertyMessage } = require('./lead-match')
 
 // Configuração segura — ler de env; nunca commitar .env
 const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/imob_smart'
@@ -105,6 +106,8 @@ async function initDB() {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `)
+    await client.query(`ALTER TABLE leads ADD COLUMN IF NOT EXISTS profile JSONB NOT NULL DEFAULT '{}'`)
+    await client.query(`ALTER TABLE leads ADD COLUMN IF NOT EXISTS blocked BOOLEAN NOT NULL DEFAULT FALSE`)
 
     // campanhas por tenant
     await client.query(`
@@ -573,19 +576,60 @@ app.get('/leads', authenticateToken, authorize('lead:read'), async (req, res) =>
 })
 
 app.post('/leads', authenticateToken, authorize('lead:write'), async (req, res) => {
-  const { name, phone, email, source = 'portal', consent = false, status = 'novo', city, uf } = req.body
+  const b = req.body || {}
+  const { name, phone, email, source = 'portal', consent = false, status = 'novo', city, uf } = b
   if (!name || !phone) {
     return res.status(400).json({ error: 'Campos obrigatórios: name, phone' })
   }
+  const profile = buildLeadProfile(b.profile || {})
   try {
     const { rows } = await pool.query(
-      `INSERT INTO leads (tenant_id, name, phone, email, source, consent, status, city, uf, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW()) RETURNING id, name, phone, email, source, consent, status, city, uf, created_at`,
-      [req.user.tenant_id, name, phone, email || null, source, consent, status || 'novo', city || null, uf || null]
+      `INSERT INTO leads (tenant_id, name, phone, email, source, consent, status, city, uf, profile) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id, name, phone, email, source, consent, status, city, uf, profile, created_at`,
+      [req.user.tenant_id, name, phone, email || null, source, consent, status || 'novo', city || null, uf || null, JSON.stringify(profile)]
     )
     res.status(201).json(rows[0])
   } catch (e) {
     res.status(500).json({ error: e.message })
   }
+})
+
+/* Perfil de busca do lead — o que a pessoa procura (compra, venda, locação). */
+app.put('/leads/:id/profile', authenticateToken, authorize('lead:write'), async (req, res) => {
+  const profile = buildLeadProfile(req.body || {})
+  try {
+    const { rows } = await pool.query(
+      `UPDATE leads SET profile = $1, updated_at = NOW() WHERE id = $2 AND tenant_id = $3 RETURNING id, name, profile`,
+      [JSON.stringify(profile), req.params.id, req.user.tenant_id])
+    if (rows.length === 0) return res.status(404).json({ error: 'Lead não encontrado neste tenant.' })
+    res.json(rows[0])
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+/* Lead → imóveis compatíveis. */
+app.get('/leads/:id/matches', authenticateToken, authorize('lead:read'), async (req, res) => {
+  const minScore = Math.max(0, Math.min(100, Number(req.query.minScore) || 60))
+  try {
+    const lead = await pool.query(`SELECT id, name, profile FROM leads WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (lead.rows.length === 0) return res.status(404).json({ error: 'Lead não encontrado neste tenant.' })
+    const props = await pool.query(`SELECT ${PROP_FIELDS} FROM properties WHERE tenant_id = $1`, [req.user.tenant_id])
+    const matches = matchPropertiesForLead(buildLeadProfile(lead.rows[0].profile || {}), props.rows, minScore)
+    res.json({ lead: { id: lead.rows[0].id, name: lead.rows[0].name }, minScore, matches })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+/* Imóvel → leads compatíveis (match reverso) com link wa.me manual. */
+app.get('/properties/:id/lead-matches', authenticateToken, authorize('lead:read'), async (req, res) => {
+  const minScore = Math.max(0, Math.min(100, Number(req.query.minScore) || 60))
+  try {
+    const prop = await pool.query(`SELECT ${PROP_FIELDS} FROM properties WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (prop.rows.length === 0) return res.status(404).json({ error: 'Imóvel não encontrado neste tenant.' })
+    const leads = await pool.query(`SELECT id, name, phone, consent, blocked, profile FROM leads WHERE tenant_id = $1`, [req.user.tenant_id])
+    const matches = matchLeadsForProperty(prop.rows[0], leads.rows, minScore).map(m => {
+      const message = buildLeadPropertyMessage(m.name, prop.rows[0], m)
+      return { ...m, waLink: `https://wa.me/${String(m.phone).replace(/\D/g, '')}?text=${encodeURIComponent(message.slice(0, 1000))}`, mode: 'manual' }
+    })
+    res.json({ property: { id: prop.rows[0].id, ref: prop.rows[0].ref, area: prop.rows[0].area }, minScore, matches, note: 'Links wa.me manuais: revise e envie. Só leads com consentimento aparecem.' })
+  } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
 /* ── Busca textual + filtros estruturados + insights ── */
@@ -1108,13 +1152,21 @@ th{background:var(--accs)}tr:last-child td{border-bottom:none}
     <div id="searchMeta" class="mut" style="margin-top:.4rem"></div>
     <div id="insightBox"></div>
     <div id="propList"></div>
+    <div id="propMatchBox" style="margin-top:.8rem"></div>
   </div>
   <h2>Leads</h2>
   <div class="card"><div class="row">
-    <input id="lName" placeholder="nome" style="max-width:150px">
-    <input id="lPhone" placeholder="telefone 5511..." style="max-width:150px">
+    <input id="lName" placeholder="nome" style="max-width:140px">
+    <input id="lPhone" placeholder="telefone 5511..." style="max-width:140px">
+    <input id="lCity" list="cityList" placeholder="cidade" style="max-width:110px">
+    <datalist id="cityList"><option value="Itapetininga"><option value="Tatuí"><option value="Sorocaba"><option value="Campinas"><option value="São Paulo"><option value="Curitiba"></datalist>
+    <select id="lPurpose" style="max-width:100px"><option value="venda">quer comprar</option><option value="locacao">quer alugar</option><option value="proprietario">quer vender/anunciar</option></select>
+    <input id="lAreas" placeholder="bairros (separados por vírgula)" style="max-width:200px">
+    <input id="lMaxPrice" type="number" min="0" placeholder="orçamento ≤ R$" style="max-width:120px">
+    <input id="lBeds" type="number" min="0" placeholder="quartos ≥" style="max-width:85px">
     <label class="mut"><input type="checkbox" id="lConsent"> consentimento</label>
     <button id="btnLead">Registrar</button></div>
+    <div class="mut" style="margin-top:.4rem">Perfil do lead alimenta o match automático: imóvel ↔ lead.</div>
     <div id="leadList"></div>
   </div>
   <h2>Locação</h2>
@@ -1147,8 +1199,12 @@ function renderKpis(p,l,ls,u){$('kpis').innerHTML=[['Imóveis',p.length],['Leads
 function renderProps(rows){$('propList').innerHTML=rows.length?'<table><tr><th>Ref</th><th>Bairro</th><th>Tipo</th><th>Preço</th><th>Detalhes</th><th>R$/m²</th><th>Score</th><th>Status</th></tr>'+rows.map(p=>{
 const det=[p.beds?p.beds+'q':'',p.bathrooms?p.bathrooms+'b':'',p.suites?p.suites+' suíte':'',p.parking_spaces?p.parking_spaces+'v':'',p.area_m2?p.area_m2+'m²':'',p.condo?'cond '+brl(p.condo):'',p.rent?'aluguel '+brl(p.rent):'',p.furnished?'mob.':'',p.pet_friendly?'pets':'',p.balcony?'var.':'',p.condition==='novo'?'novo':''].filter(Boolean).join(' · ');
 return '<tr><td>'+(p.ref||'')+'</td><td>'+(p.area||'')+'</td><td>'+(p.type||'')+'</td><td>'+brl(p.price)+'</td><td class="mut">'+(det||'—')+'</td><td>'+(p.price_per_m2?brl(p.price_per_m2):'—')+'</td><td>'+(p.score!=null?'<strong>'+p.score+'</strong>/100'+((p.matched||p.whyNot)?'<br><span class="mut" style="font-size:.75rem">'+[...(p.matched||[]).slice(0,2),...(p.whyNot||[]).slice(0,1)].join('; ')+'</span>':''):'—')+'</td><td>'+(p.status||'')+'</td></tr>'}).join('')+'</table>':'<p class="mut">Nenhum imóvel ainda.</p>'}
-function renderLeads(rows){$('leadList').innerHTML=rows.length?'<table><tr><th>Nome</th><th>Telefone</th><th>Origem</th><th>Consent.</th><th>Status</th><th></th></tr>'+rows.map(l=>'<tr><td>'+(l.name||'')+'</td><td>'+(l.phone||'')+'</td><td>'+(l.source||'')+'</td><td>'+(l.consent?'sim':'não')+'</td><td>'+(l.status||'')+'</td><td>'+(l.consent?'<button class="sec" onclick="waLink(\\\''+l.id+'\\\')">Link WhatsApp</button>':'')+'</td></tr>').join('')+'</table>':'<p class="mut">Nenhum lead ainda.</p>'}
-window.waLink=async id=>{try{const r=await api('/leads/'+id+'/manual-contact-link',{method:'POST',body:JSON.stringify({})});await api('/manual-actions/'+r.actionId+'/clicked',{method:'POST',body:'{}'});window.open(r.link,'_blank');msg('Link aberto — revise e envie no WhatsApp. Registre a resposta no painel.','info')}catch(e){msg(e.message,'err')}}
+function renderLeads(rows){$('leadList').innerHTML=rows.length?'<table><tr><th>Nome</th><th>Cidade</th><th>Procura</th><th>Perfil</th><th>Consent.</th><th></th></tr>'+rows.map(l=>{
+const prof=l.profile||{};const busca=[prof.purpose==='locacao'?'alugar':prof.purpose==='venda'?'comprar':'',prof.areas?.length?prof.areas.join('/'):'',prof.max_price?'≤'+brl(prof.max_price):'',prof.max_rent?'aluguel ≤'+brl(prof.max_rent):'',prof.min_beds?prof.min_beds+'+q':'',prof.furnished?'mob.':''].filter(Boolean).join(' · ')||'—';
+return '<tr><td>'+(l.name||'')+'</td><td>'+(l.city||'—')+'</td><td>'+(l.source||'')+'</td><td class="mut">'+busca+'</td><td>'+(l.consent?'sim':'não')+'</td><td>'+(l.consent?'<button class="sec" onclick="leadMatches(\\\''+l.id+'\\\',\\\''+(l.name||'').replace(/'/g,'')+'\\\')">Imóveis p/ este lead</button> ':'<span class="mut">sem consent.</span>')+'</td></tr>'}).join('')+'</table>':'<p class="mut">Nenhum lead ainda.</p>'}
+window.leadMatches=async(id,name)=>{try{const r=await api('/leads/'+id+'/matches?minScore=60');if(!r.matches.length)return msg('Nenhum imóvel compatível (score ≥ 60) para '+name+'.','info');renderProps(r.matches);$('searchMeta').textContent='Imóveis compatíveis com '+name+' (score ≥ '+r.minScore+') — '+r.matches.length+' resultado(s)';window.scrollTo({top:0,behavior:'smooth'})}catch(e){msg(e.message,'err')}}
+window.propLeadMatches=async(id,ref)=>{try{const r=await api('/properties/'+id+'/lead-matches?minScore=60');const box=document.getElementById('propMatchBox');if(!r.matches.length){box.innerHTML='<p class="mut">Nenhum lead compatível com '+ref+' ainda. Cadastre leads com perfil e consentimento.</p>';return}
+box.innerHTML='<table><tr><th>Lead</th><th>Score</th><th>Aderência</th><th>Contato (manual)</th></tr>'+r.matches.map(m=>'<tr><td>'+(m.name||'')+'</td><td><strong>'+m.score+'</strong>/100</td><td class="mut">'+((m.matched||[]).slice(0,3).join('; ')||'—')+'</td><td><a class="pill ok" style="text-decoration:none" href="'+m.waLink+'" target="_blank" onclick="fetch(\'/manual-actions/x\',{method:\'POST\'})">Abrir WhatsApp</a></td></tr>').join('')+'</table><p class="mut">Revise a mensagem e envie manualmente. Só leads com consentimento aparecem.</p>'}catch(e){msg(e.message,'err')}}
 function renderLeases(rows){$('leaseList').innerHTML=rows.length?'<table><tr><th>Locatário</th><th>Imóvel</th><th>Valor</th><th>Início</th><th>Status</th><th>Parcelas</th><th></th></tr>'+rows.map(l=>'<tr><td>'+(l.applicant_name||'')+'</td><td>'+(l.property_ref||'')+'</td><td>'+brl(l.value)+'</td><td>'+(l.start_date||'')+'</td><td>'+(l.status||'')+'</td><td>'+(l.pending_charges!=null?l.pending_charges+' em aberto · '+brl(l.paid_total)+' pago':'—')+'</td><td>'+rentalActions(l)+'</td></tr>').join('')+'</table>':'<p class="mut">Nenhum contrato ainda.</p>'}
 function rentalActions(l){let h='';if(l.status==='rascunho')h+='<button class="sec" onclick="leaseAct(\\\''+l.id+'\\\',\\\'activate\\\')">Ativar</button> ';if(l.status==='ativa')h+='<button class="sec" onclick="payFirst(\\\''+l.id+'\\\')">Registrar 1º pagamento</button>';return h}
 window.leaseAct=async(id,act)=>{try{await api('/leases/'+id+'/'+act,{method:'POST',body:JSON.stringify({})});msg('Contrato atualizado.','info');loadAll()}catch(e){msg(e.message,'err')}}
@@ -1171,7 +1227,7 @@ if(c.pets===true)$('qPets').checked=true;}catch(e){msg(e.message,'err')}}
 $('btnSearch').onclick=runSearch;
 let searchTimer; $('qNote').addEventListener('input',()=>{clearTimeout(searchTimer);if($('qNote').value.trim().length>=4)searchTimer=setTimeout(runSearch,650)});
 ['qPurpose','qMinBeds','qMinArea','qMaxPrice','qFurnished','qPets','qSort'].forEach(id=>$(id).addEventListener('change',runSearch));
-$('btnLead').onclick=async()=>{try{await api('/leads',{method:'POST',body:JSON.stringify({name:$('lName').value,phone:$('lPhone').value.replace(/\\D/g,''),consent:$('lConsent').checked,source:'painel'})});msg('Lead registrado.','info');loadAll()}catch(e){msg(e.message,'err')}};
+$('btnLead').onclick=async()=>{try{const purpose=$('lPurpose').value;const profile={purpose:purpose==='proprietario'?null:purpose,areas:$('lAreas').value.split(',').map(x=>x.trim()).filter(Boolean),max_price:Number($('lMaxPrice').value)||null,min_beds:Number($('lBeds').value)||null};await api('/leads',{method:'POST',body:JSON.stringify({name:$('lName').value,phone:$('lPhone').value.replace(/\\D/g,''),city:$('lCity').value,consent:$('lConsent').checked,source:'painel',profile})});msg('Lead registrado com perfil de busca.','info');loadAll()}catch(e){msg(e.message,'err')}};
 $('btnLease').onclick=async()=>{try{await api('/leases',{method:'POST',body:JSON.stringify({property_id:$('leProp').value,applicant_name:$('leApp').value,value:Number($('leVal').value),start_date:$('leStart').value,months:12})});msg('Contrato criado em rascunho com 12 cobranças.','info');loadAll()}catch(e){msg(e.message,'err')}};
 $('pass').addEventListener('keydown',e=>{if(e.key==='Enter')$('btnLogin').click()});
 showApp();
