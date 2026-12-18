@@ -22,15 +22,7 @@ const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://postgres:postgres
 const JWT_SECRET = process.env.JWT_SECRET || 'change-this-immediately-in-production'
 const PORT = process.env.PORT || 3000
 
-// Em testes de integração (MOCK_DB=1 sem DATABASE_URL), usamos mock em memória
-// para validar os endpoints HTTP end-to-end sem banco externo.
-let pool
-if (process.env.MOCK_DB === '1' && !process.env.DATABASE_URL) {
-  const { createMockPool } = require('../tests/helpers/pg-mock')
-  pool = createMockPool().pool
-} else {
-  pool = new Pool({ connectionString: DATABASE_URL, max: 20 })
-}
+const pool = new Pool({ connectionString: DATABASE_URL, max: 20 })
 
 async function initDB() {
   const client = await pool.connect()
