@@ -74,14 +74,27 @@ function hasMeaningfulProfile(profile) {
 }
 
 /**
- * Match reverso: dado um imóvel, encontra leads compatíveis.
- * Exige: consentimento ativo, não bloqueado e perfil com ao menos um critério.
+ * Match reverso: dado um imóvel, encontra leads compatíveis (com e sem consentimento).
+ * Lead com consentimento ou bloqueado aparece SEM link wa.me, só para decisão humana.
  */
 function matchLeadsForProperty(property, leads, minScore = 60) {
   const results = []
   for (const lead of leads || []) {
-    if (!lead.consent || lead.blocked) continue
     const profile = lead.profile || {}
+    const scoreOnly = m => ({
+      leadId: lead.id, name: lead.name, phone: lead.phone,
+      score: Math.max(0, Math.min(100, m.score)),
+      matched: m.matched, whyNot: m.whyNot,
+      consent: !!lead.consent, blocked: !!lead.blocked,
+      waLink: null, contactBlocked: true,
+    })
+    if (!lead.consent || lead.blocked) {
+      if (!hasMeaningfulProfile(profile)) continue
+      const m = matchProperty(property, profileToCriteria(profile))
+      if (Math.max(0, Math.min(100, m.score)) >= minScore) results.push(scoreOnly(m))
+      continue
+    }
+    if (!hasMeaningfulProfile(profile)) continue
     if (!hasMeaningfulProfile(profile)) continue
     const criteria = profileToCriteria(profile)
     const m = matchProperty(property, criteria)
@@ -98,7 +111,16 @@ function matchLeadsForProperty(property, leads, minScore = 60) {
     }
 
     const score = Math.max(0, Math.min(100, m.score))
-    if (score >= minScore) results.push({ leadId: lead.id, name: lead.name, phone: lead.phone, score, matched: m.matched, whyNot: m.whyNot })
+    if (score >= minScore) {
+      const message = buildLeadPropertyMessage(m.name, property)
+      results.push({
+        leadId: lead.id, name: lead.name, phone: lead.phone,
+        score, matched: m.matched, whyNot: m.whyNot,
+        consent: !!lead.consent, blocked: !!lead.blocked,
+        waLink: `https://wa.me/${String(lead.phone).replace(/\D/g, '')}?text=${encodeURIComponent(message.slice(0, 1000))}`,
+        mode: 'manual',
+      })
+    }
   }
   return results.sort((a, b) => b.score - a.score)
 }

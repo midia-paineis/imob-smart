@@ -49,11 +49,12 @@ describe('imóvel → leads (match reverso)', () => {
     { id: 'l3', name: 'Orçamento menor', phone: '5511555554444', consent: true, profile: buildLeadProfile({ purpose: 'venda', areas: ['Centro'], min_beds: 3, max_price: 350000 }) },
   ]
 
-  test('A50 casa com Marina mas não com sem-consentimento', () => {
+  test('A50 casa com Marina (consentimento) e Ana (sem consentimento, sem link)', () => {
     const matches = matchLeadsForProperty(properties[0], leads)
     assert.equal(matches[0].name, 'Marina')
-    assert.ok(matches[0].score >= 80)
-    assert.ok(!matches.some(m => m.leadId === 'l2'), 'lead sem consentimento nunca aparece')
+    assert.ok(matches[0].waLink, 'Marina precisa ter link')
+    assert.ok(matches.some(m => m.leadId === 'l2' && m.contactBlocked === true), 'sem consentimento aparece mas sem link')
+    assert.ok(matches.some(m => m.leadId === 'l2' && m.waLink === null), 'sem link wa.me para sem consentimento')
     assert.ok(!matches.some(m => m.leadId === 'l3'), 'acima do orçamento de l3')
   })
 

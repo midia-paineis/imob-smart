@@ -12,7 +12,7 @@ const {
 } = require('./social')
 const { registerRentalsRoutes } = require('./rentals')
 const { validateCoordinates, buildMapLink, normalizeAlertSettings, renderInsightsReport } = require('./advanced-search')
-const { buildLeadProfile, matchPropertiesForLead, matchLeadsForProperty, buildLeadPropertyMessage } = require('./lead-match')
+const { buildLeadProfile, matchPropertiesForLead, matchLeadsForProperty } = require('./lead-match')
 
 // Configuração segura — ler de env; nunca commitar .env
 const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/imob_smart'
@@ -624,11 +624,8 @@ app.get('/properties/:id/lead-matches', authenticateToken, authorize('lead:read'
     const prop = await pool.query(`SELECT ${PROP_FIELDS} FROM properties WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
     if (prop.rows.length === 0) return res.status(404).json({ error: 'Imóvel não encontrado neste tenant.' })
     const leads = await pool.query(`SELECT id, name, phone, consent, blocked, profile FROM leads WHERE tenant_id = $1`, [req.user.tenant_id])
-    const matches = matchLeadsForProperty(prop.rows[0], leads.rows, minScore).map(m => {
-      const message = buildLeadPropertyMessage(m.name, prop.rows[0], m)
-      return { ...m, waLink: `https://wa.me/${String(m.phone).replace(/\D/g, '')}?text=${encodeURIComponent(message.slice(0, 1000))}`, mode: 'manual' }
-    })
-    res.json({ property: { id: prop.rows[0].id, ref: prop.rows[0].ref, area: prop.rows[0].area }, minScore, matches, note: 'Links wa.me manuais: revise e envie. Só leads com consentimento aparecem.' })
+    const matches = matchLeadsForProperty(prop.rows[0], leads.rows, minScore)
+    res.json({ property: { id: prop.rows[0].id, ref: prop.rows[0].ref, area: prop.rows[0].area }, minScore, matches, note: 'Leads sem consentimento aparecem sem link wa.me — você decide se pede autorização ou descarta. Links wa.me só para leads com consentimento ativo.' })
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
