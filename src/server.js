@@ -13,13 +13,24 @@ const {
 const { registerRentalsRoutes } = require('./rentals')
 const { validateCoordinates, buildMapLink, normalizeAlertSettings, renderInsightsReport } = require('./advanced-search')
 const { buildLeadProfile, matchPropertiesForLead, matchLeadsForProperty } = require('./lead-match')
+const {
+  autoModel, generate, generatePropertyDescription, analyzeLegalText, explainMatch, marketInsights,
+} = require('./ai-local')
 
 // Configuração segura — ler de env; nunca commitar .env
 const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/imob_smart'
 const JWT_SECRET = process.env.JWT_SECRET || 'change-this-immediately-in-production'
 const PORT = process.env.PORT || 3000
 
-const pool = new Pool({ connectionString: DATABASE_URL, max: 20 })
+// Em testes de integração (MOCK_DB=1 sem DATABASE_URL), usamos mock em memória
+// para validar os endpoints HTTP end-to-end sem banco externo.
+let pool
+if (process.env.MOCK_DB === '1' && !process.env.DATABASE_URL) {
+  const { createMockPool } = require('../tests/helpers/pg-mock')
+  pool = createMockPool().pool
+} else {
+  pool = new Pool({ connectionString: DATABASE_URL, max: 20 })
+}
 
 async function initDB() {
   const client = await pool.connect()
@@ -1230,6 +1241,82 @@ $('pass').addEventListener('keydown',e=>{if(e.key==='Enter')$('btnLogin').click(
 showApp();
 </script>
 </body></html>`)
+})
+
+/* ── IA Local (Anthropic via Ollama) com seleção automática de modelo ── */
+app.get('/ai/status', authenticateToken, async (req, res) => {
+  try {
+    const { listModels } = require('./ai-local')
+    const models = await listModels()
+    res.json({
+      ok: models.ok,
+      models: models.models || [],
+      autoModel: {
+        generate: autoModel('generate'),
+        code: autoModel('code'),
+        legal: autoModel('legal'),
+        analysis: autoModel('analysis'),
+        match: autoModel('match'),
+        quick: autoModel('quick'),
+      },
+      note: 'IA local rodando no Ollama — nenhum dado sai para APIs externas.',
+    })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/ai/generate', authenticateToken, authorize('property:read'), async (req, res) => {
+  const { prompt, model = 'auto', system = '', task = 'generate' } = req.body || {}
+  if (!prompt || String(prompt).trim().length < 3) return res.status(400).json({ error: 'Informe um prompt (mín. 3 caracteres).' })
+  try {
+    const result = await generate({ prompt: String(prompt).slice(0, 4000), model, system, temperature: 0.3, task })
+    res.json({ model: result.model, response: result.response, duration_ms: result.totalDuration })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/properties/:id/ai-description', authenticateToken, authorize('property:write'), async (req, res) => {
+  const { tone = 'profissional', model = 'auto' } = req.body || {}
+  try {
+    const { rows } = await pool.query(`SELECT * FROM properties WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (rows.length === 0) return res.status(404).json({ error: 'Imóvel não encontrado neste tenant.' })
+    const p = rows[0]
+    const result = await generatePropertyDescription({ property: p, tone, model })
+    res.json({ propertyId: p.id, ref: p.ref, description: result.description, model: result.model })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/ai/analyze-legal', authenticateToken, authorize('property:read'), async (req, res) => {
+  const { text, model = 'auto' } = req.body || {}
+  if (!text || String(text).trim().length < 20) return res.status(400).json({ error: 'Informe o texto jurídico (mín. 20 caracteres).' })
+  try {
+    const result = await analyzeLegalText({ text: String(text).slice(0, 4000), model })
+    res.json({ analysis: result.analysis, model: result.model })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.get('/leads/:id/ai-match-explain/:propertyId', authenticateToken, authorize('lead:read'), async (req, res) => {
+  const { model = 'auto' } = req.query
+  try {
+    const lead = await pool.query(`SELECT id, name, profile FROM leads WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.user.tenant_id])
+    if (lead.rows.length === 0) return res.status(404).json({ error: 'Lead não encontrado neste tenant.' })
+    const prop = await pool.query(`SELECT * FROM properties WHERE id = $1 AND tenant_id = $2`, [req.params.propertyId, req.user.tenant_id])
+    if (prop.rows.length === 0) return res.status(404).json({ error: 'Imóvel não encontrado neste tenant.' })
+    const profile = lead.rows[0].profile || {}
+    const { matchPropertiesForLead } = require('./lead-match')
+    const matches = matchPropertiesForLead(buildLeadProfile(profile), [prop.rows[0]], 0)
+    const score = matches[0]?.score ?? 0
+    const result = await explainMatch({ lead: { name: lead.rows[0].name, profile }, property: prop.rows[0], score, model })
+    res.json({ leadId: lead.rows[0].id, propertyId: prop.rows[0].id, score, explanation: result.explanation, model: result.model })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.get('/ai/market-insights', authenticateToken, authorize('property:read'), async (req, res) => {
+  const { model = 'auto' } = req.query
+  try {
+    const { rows } = await pool.query(`SELECT ${PROP_FIELDS} FROM properties WHERE tenant_id = $1`, [req.user.tenant_id])
+    const insights = computeInsights(rows)
+    const result = await marketInsights({ insights, model })
+    res.json({ summary: result.summary, model: result.model, insights })
+  } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
 /* ── Complementos: campanhas, upload de fotos, feeds, cobranças, triagem, calendário, tenants ── */
